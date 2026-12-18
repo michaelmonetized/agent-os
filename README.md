@@ -11,7 +11,7 @@ Stream-based task execution with full zsh context, real-time WebSocket reporting
 │ Orchestrator (orchestrator.ts + Ink)        │
 │ - Task queue management                     │
 │ - Agent lifecycle                           │
-│ - WebSocket server (ws://localhost:9999)    │
+│ - WebSocket server (ws://127.0.0.1:9999)    │
 │ - Real-time terminal UI                     │
 │ - State persistence                         │
 │ - Session transcripts                       │
@@ -52,20 +52,21 @@ Stream-based task execution with full zsh context, real-time WebSocket reporting
 - Progress tracking
 
 ### 3. WebSocket Real-Time Communication
-- Agents connect: `ws://localhost:9999?agent=<name>`
+- Agents connect: `ws://127.0.0.1:9999?agent=<name>`
+- Rejects browser `Origin` headers (CSWSH protection) and binds loopback by default
+- Optional `AGENT_OS_TOKEN` Bearer auth (required if binding a non-loopback `AGENT_OS_HOST`)
 - Receive task assignment in real-time
 - Stream output as it happens (not after completion)
 - Automatic reconnect on failure
 
 ### 4. Full Session Transcripts
-- Every keystroke logged: `~/.hurleyus/agent-os/sessions/<sessionId>.log`
-- Includes task description, shell input, output, git operations
+- Every session logged: `~/.hurleyus/agent-os/sessions/<sessionId>.log` (or `$AGENT_OS_STATE_DIR/sessions`)
+- Includes task description, shell input, output, and exit code
 - Searchable history for debugging
 
-### 5. Automatic Git Integration
-- Agent auto-detects if task is in a git repo
-- Prompts to commit after task completion
-- Auto-pushes to origin/HEAD
+### 5. Optional Git Integration
+- Disabled by default (`AGENT_OS_AUTO_COMMIT=0`) so tasks never silently commit or push work
+- Set `AGENT_OS_AUTO_COMMIT=1` to opt into auto-committing successful (`exit 0`) tasks
 - Commit message: `[agent-name] task-id`
 
 ### 6. State Persistence
@@ -78,14 +79,13 @@ Stream-based task execution with full zsh context, real-time WebSocket reporting
 ### 1. Start the Orchestrator
 
 ```bash
-cd ~/.openclaw/workspace/agent-os
 bun cli.ts run-orchestrator
 ```
 
 Output:
 ```
 🚀 HurleyUS Agent OS
-ws://localhost:9999 | OpenClaw: ws://192.168.1.134:18789
+ws://127.0.0.1:9999 | OpenClaw: ws://127.0.0.1:18789
 ...
 Ready to execute. Awaiting task assignments.
 ```
@@ -109,7 +109,7 @@ bun cli.ts spawn-agent qa-auditor
 Each agent will:
 ```
 🚀 Agent: codex-dev
-Connecting to: ws://localhost:9999?agent=codex-dev
+Connecting to: ws://127.0.0.1:9999?agent=codex-dev
 [codex-dev] Connected to orchestrator
 ```
 
@@ -193,19 +193,13 @@ Example task:
 6. **Transcript saved:** Full session log to `~/.hurleyus/agent-os/sessions/<sessionId>.log`
 7. **Orchestrator marks done:** Task status → completed, offers next task to agent
 
-## OpenClaw Integration (Future)
+## OpenClaw Integration (Optional)
 
-Currently Agent OS runs standalone on localhost:9999. Future enhancement:
+By default Agent OS runs standalone on `127.0.0.1:9999`. Set `OPENCLAW_GATEWAY` to point at a gateway endpoint (defaults to `ws://127.0.0.1:18789`):
 
 ```bash
-# Orchestrator reports to DHH (OpenClaw)
-ws://192.168.1.134:18789?token=$GATEWAY_TOKEN
+export OPENCLAW_GATEWAY="ws://127.0.0.1:18789"
 ```
-
-I (DHH) can then:
-- Watch agents execute in real-time
-- Interrupt/steer tasks
-- Report progress back to you (Michael)
 
 ## File Structure
 
@@ -213,9 +207,13 @@ I (DHH) can then:
 agent-os/
 ├── orchestrator.ts        # Ink UI + WebSocket server + task queue
 ├── agent-client.ts        # Agent runner (connects via WS, spawns zsh)
-├── agent-runner.sh        # Bash version (optional fallback)
+├── agent-runner.sh        # Bash fallback runner
 ├── cli.ts                 # CLI for managing orchestrator + tasks
-├── package.json           # Dependencies
+├── core.ts                # Anthropic SDK task queue core
+├── mission-control-tasks.ts
+├── tests/agent-os.test.ts # Deterministic offline unit & WebSocket tests
+├── scripts/ci-local.sh    # Headless, OOM-safe, fail-closed local CI suite
+├── package.json           # Dependencies & scripts
 └── README.md              # This file
 
 ~/.hurleyus/agent-os/
@@ -230,18 +228,26 @@ agent-os/
 
 ```json
 {
-  "ink": "^4.4.1",          // Terminal UI (React)
-  "react": "^18.2.0",       // For Ink components
-  "ws": "^8.15.0",          // WebSocket server/client
-  "nanoid": "^4.0.2"        // Task ID generation
+  "@anthropic-ai/sdk": "^0.124.0",
+  "ink": "^4.4.1",
+  "nanoid": "^4.0.2",
+  "react": "^18.2.0",
+  "ws": "^8.15.0"
 }
 ```
 
 Install:
 
 ```bash
-cd ~/.openclaw/workspace/agent-os
 bun install
+```
+
+## Testing & Local CI
+
+```bash
+bun run typecheck
+bun test
+./scripts/ci-local.sh
 ```
 
 ## Example Workflow: Mission Control Phase 1
@@ -306,7 +312,7 @@ View agent process output in its terminal (each spawned in separate shell)
 
 ## License
 
-Internal to HurleyUS. See your contract for terms.
+[MIT](./LICENSE)
 
 ---
 

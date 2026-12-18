@@ -6,175 +6,281 @@
  */
 
 import { WebSocket } from 'ws';
-import { spawn } from 'child_process';
-import * as fs from 'fs';
-import * as path from 'path';
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { nanoid } from 'nanoid';
 
-const AGENT_NAME = process.argv[2] || `agent-${nanoid(4)}`;
-const ORCHESTRATOR_URL = process.argv[3] || 'ws://localhost:9999';
+const DEFAULT_ORCHESTRATOR_URL = 'ws://127.0.0.1:9999';
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-const SESSION_DIR = path.join(process.env.HOME!, '.hurleyus', 'agent-os', 'sessions');
-fs.mkdirSync(SESSION_DIR, { recursive: true });
+export interface DispatchedTask {
+  id: string;
+  title: string;
+  description: string;
+  type: string;
+}
 
-interface TaskMessage {
+export interface TaskMessage {
   type: 'task_dispatch';
-  task: {
-    id: string;
-    title: string;
-    description: string;
-    type: string;
-  };
+  task: DispatchedTask;
   sessionId: string;
 }
 
-let currentSessionId = '';
-let currentTaskId = '';
-let ws: WebSocket;
-
-function connect() {
-  ws = new WebSocket(`${ORCHESTRATOR_URL}?agent=${AGENT_NAME}`);
-
-  ws.on('open', () => {
-    console.log(`[${AGENT_NAME}] Connected to orchestrator`);
-  });
-
-  ws.on('message', (data) => {
-    const message: TaskMessage = JSON.parse(data.toString());
-
-    if (message.type === 'task_dispatch') {
-      currentSessionId = message.sessionId;
-      currentTaskId = message.task.id;
-      executeTask(message.task);
-    }
-  });
-
-  ws.on('error', (err) => {
-    console.error(`[${AGENT_NAME}] WebSocket error:`, err);
-  });
-
-  ws.on('close', () => {
-    console.log(`[${AGENT_NAME}] Disconnected. Reconnecting in 5s...`);
-    setTimeout(connect, 5000);
-  });
+export function getSessionDir(): string {
+  const base =
+    process.env.AGENT_OS_STATE_DIR || path.join(os.homedir(), '.hurleyus', 'agent-os');
+  return path.join(base, 'sessions');
 }
 
-async function executeTask(task: any) {
-  console.log(`[${AGENT_NAME}] Executing: ${task.title}`);
-  
-  const transcript: string[] = [
-    `Task: ${task.title}`,
-    `Description: ${task.description}`,
-    `Started: ${new Date().toISOString()}`,
-    '',
-  ];
-
-  // Spawn interactive zsh shell
-  const shell = spawn('zsh', ['-i', '-c', buildShellCommand(task.description)], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      AGENT_NAME,
-      TASK_ID: currentTaskId,
-      SESSION_ID: currentSessionId,
-    },
-  });
-
-  let stdout = '';
-  let stderr = '';
-
-  shell.stdout.on('data', (data) => {
-    const text = data.toString();
-    stdout += text;
-    transcript.push(text.trim());
-    
-    // Stream to orchestrator in real-time
-    sendMessage('task_output', {
-      output: text,
-      sessionId: currentSessionId,
-    });
-  });
-
-  shell.stderr.on('data', (data) => {
-    const text = data.toString();
-    stderr += text;
-    transcript.push(`ERROR: ${text.trim()}`);
-    
-    sendMessage('task_output', {
-      output: `[ERROR] ${text}`,
-      sessionId: currentSessionId,
-    });
-  });
-
-  shell.on('close', (code) => {
-    transcript.push(`Completed: ${new Date().toISOString()}`);
-    transcript.push(`Exit code: ${code}`);
-
-    // Save transcript
-    const transcriptPath = path.join(SESSION_DIR, `${currentSessionId}.log`);
-    fs.writeFileSync(transcriptPath, transcript.join('\n'));
-
-    // Report result to orchestrator
-    if (code === 0) {
-      sendMessage('task_complete', {
-        taskId: currentTaskId,
-        sessionId: currentSessionId,
-        result: stdout,
-      });
-      console.log(`[${AGENT_NAME}] Task completed successfully`);
-    } else {
-      sendMessage('task_failed', {
-        taskId: currentTaskId,
-        sessionId: currentSessionId,
-        error: `Exited with code ${code}: ${stderr || stdout}`,
-      });
-      console.log(`[${AGENT_NAME}] Task failed with exit code ${code}`);
-    }
-  });
+export function isSafeSessionId(sessionId: unknown): sessionId is string {
+  return typeof sessionId === 'string' && SESSION_ID_RE.test(sessionId);
 }
 
-function buildShellCommand(description: string): string {
+export function resolveSafeTranscriptPath(sessionDir: string, sessionId: string): string {
+  if (!isSafeSessionId(sessionId)) {
+    throw new Error(`Invalid sessionId: ${String(sessionId)}`);
+  }
+  const baseDir = path.resolve(sessionDir);
+  const target = path.resolve(baseDir, `${sessionId}.log`);
+  if (!target.startsWith(`${baseDir}${path.sep}`)) {
+    throw new Error(`Transcript path escapes session directory: ${sessionId}`);
+  }
+  return target;
+}
+
+export function buildWebSocketUrl(baseUrl: string, agentName: string): string {
+  const parsed = new URL(baseUrl);
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new Error(`Unsupported orchestrator URL protocol: ${parsed.protocol}`);
+  }
+  parsed.searchParams.set('agent', agentName);
+  return parsed.toString();
+}
+
+/**
+ * Build the zsh script executed for a dispatched task.
+ * Metadata (`AGENT_NAME`, `TASK_ID`, `SESSION_ID`) are read strictly from child
+ * environment variables passed to `spawn()` — never interpolated into shell source.
+ * Auto-commit/push is opt-in via `AGENT_OS_AUTO_COMMIT=1` and only runs on exit 0.
+ * Preserves and exits with the task's actual exit status.
+ */
+export function buildShellCommand(description: string): string {
   return `
-    source ~/.zshrc
-    export AGENT_NAME='${AGENT_NAME}'
-    export TASK_ID='${currentTaskId}'
-    export SESSION_ID='${currentSessionId}'
-    
+    [ -f ~/.zshrc ] && source ~/.zshrc
+
     # Load HurleyUS context if available
     [ -f ~/.hurleyus/GOALS ] && source ~/.hurleyus/GOALS
     [ -f ~/.hurleyus/TASKS ] && source ~/.hurleyus/TASKS
-    
-    # Execute task
-    ${description}
-    
-    # Auto-commit if in a git repo
-    if git rev-parse --git-dir > /dev/null 2>&1; then
+
+    # Execute task and capture its exact exit status
+    (
+      ${description}
+    )
+    task_status=$?
+
+    # Opt-in auto-commit/push only when explicitly enabled and the task succeeded
+    if [ "\${AGENT_OS_AUTO_COMMIT:-0}" = "1" ] && [ "$task_status" -eq 0 ] && git rev-parse --git-dir > /dev/null 2>&1; then
       echo ''
       echo 'Auto-committing changes...'
       git add -A 2>/dev/null || true
       if ! git diff --cached --quiet 2>/dev/null; then
-        git commit -m "[${AGENT_NAME}] ${currentTaskId}" 2>/dev/null || true
+        git commit -m "[$AGENT_NAME] $TASK_ID" 2>/dev/null || true
         git push origin HEAD 2>/dev/null || true
       fi
     fi
+
+    exit "$task_status"
   `;
 }
 
-function sendMessage(type: string, payload: any) {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({
-      type,
-      ...payload,
-    }));
+function startAgentClient() {
+  const agentName = process.argv[2] || `agent-${nanoid(4)}`;
+  const orchestratorUrl = buildWebSocketUrl(
+    process.argv[3] || DEFAULT_ORCHESTRATOR_URL,
+    agentName
+  );
+  const authToken = process.env.AGENT_OS_TOKEN;
+
+  const sessionDir = getSessionDir();
+  fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+
+  let ws: WebSocket;
+  let busy = false;
+
+  function sendMessage(type: string, payload: Record<string, unknown>) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type, ...payload }));
+    }
   }
+
+  function executeTask(task: DispatchedTask, sessionId: string) {
+    if (busy) {
+      sendMessage('task_failed', {
+        taskId: task.id,
+        sessionId,
+        error: `Agent ${agentName} is already executing a task`,
+      });
+      return;
+    }
+
+    if (!isSafeSessionId(sessionId)) {
+      console.error(`[${agentName}] Refusing unsafe sessionId`);
+      sendMessage('task_failed', {
+        taskId: task.id,
+        sessionId: '',
+        error: 'Invalid sessionId received from orchestrator',
+      });
+      return;
+    }
+
+    busy = true;
+    const taskId = task.id;
+    console.log(`[${agentName}] Executing: ${task.title}`);
+    sendMessage('task_start', { taskId, sessionId });
+
+    const transcript: string[] = [
+      `Task: ${task.title}`,
+      `Description: ${task.description}`,
+      `Started: ${new Date().toISOString()}`,
+      '',
+    ];
+
+    const shell = spawn('zsh', ['-i', '-c', buildShellCommand(task.description)], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        AGENT_NAME: agentName,
+        TASK_ID: taskId,
+        SESSION_ID: sessionId,
+      },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+
+    const finalize = (code: number | null, spawnError?: string) => {
+      if (finished) return;
+      finished = true;
+      busy = false;
+
+      transcript.push(`Completed: ${new Date().toISOString()}`);
+      transcript.push(`Exit code: ${code ?? -1}`);
+      if (spawnError) {
+        transcript.push(`Spawn error: ${spawnError}`);
+      }
+
+      try {
+        fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+        const transcriptPath = resolveSafeTranscriptPath(sessionDir, sessionId);
+        fs.writeFileSync(transcriptPath, transcript.join('\n'), { mode: 0o600 });
+      } catch (err) {
+        console.error(`[${agentName}] Failed to write transcript:`, err);
+      }
+
+      if (code === 0 && !spawnError) {
+        sendMessage('task_complete', {
+          taskId,
+          sessionId,
+          result: stdout,
+        });
+        console.log(`[${agentName}] Task completed successfully`);
+      } else {
+        const reason = spawnError
+          ? `Failed to spawn zsh: ${spawnError}`
+          : `Exited with code ${code}: ${stderr || stdout}`;
+        sendMessage('task_failed', {
+          taskId,
+          sessionId,
+          error: reason,
+        });
+        console.log(`[${agentName}] Task failed: ${reason}`);
+      }
+    };
+
+    shell.on('error', (err) => {
+      finalize(null, err.message);
+    });
+
+    shell.stdout.on('data', (data) => {
+      const text = data.toString();
+      stdout += text;
+      transcript.push(text.trim());
+      sendMessage('task_output', {
+        output: text,
+        sessionId,
+      });
+    });
+
+    shell.stderr.on('data', (data) => {
+      const text = data.toString();
+      stderr += text;
+      transcript.push(`ERROR: ${text.trim()}`);
+      sendMessage('task_output', {
+        output: `[ERROR] ${text}`,
+        sessionId,
+      });
+    });
+
+    shell.on('close', (code) => {
+      finalize(code);
+    });
+  }
+
+  function connect() {
+    const wsOptions = authToken
+      ? { headers: { Authorization: `Bearer ${authToken}` } }
+      : undefined;
+    ws = new WebSocket(orchestratorUrl, wsOptions);
+
+    ws.on('open', () => {
+      console.log(`[${agentName}] Connected to orchestrator`);
+    });
+
+    ws.on('message', (data) => {
+      let message: Partial<TaskMessage>;
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (typeof parsed !== 'object' || parsed === null) return;
+        message = parsed as Partial<TaskMessage>;
+      } catch {
+        console.error(`[${agentName}] Ignored malformed JSON from orchestrator`);
+        return;
+      }
+
+      if (
+        message.type === 'task_dispatch' &&
+        message.task &&
+        typeof message.task.id === 'string' &&
+        typeof message.task.description === 'string' &&
+        typeof message.sessionId === 'string'
+      ) {
+        executeTask(message.task, message.sessionId);
+      }
+    });
+
+    ws.on('error', (err) => {
+      console.error(`[${agentName}] WebSocket error:`, err);
+    });
+
+    ws.on('close', () => {
+      console.log(`[${agentName}] Disconnected. Reconnecting in 5s...`);
+      setTimeout(connect, 5000);
+    });
+  }
+
+  connect();
+
+  const pingInterval = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.ping();
+    }
+  }, 30000);
+  pingInterval.unref?.();
 }
 
-// Start agent
-connect();
-
-// Keep alive
-setInterval(() => {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.ping();
-  }
-}, 30000);
+if (import.meta.main) {
+  startAgentClient();
+}

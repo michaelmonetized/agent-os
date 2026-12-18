@@ -1,6 +1,6 @@
 /**
  * HurleyUS Agent OS — Autonomous task orchestration for tight deadlines
- * 
+ *
  * Design:
  * - Task queue (pull-based, not cron)
  * - Agent pools (parallel execution)
@@ -10,37 +10,46 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
-import * as fs from "fs";
-import * as path from "path";
+import { nanoid } from "nanoid";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
-// Load .env (MUST happen first!)
-function loadEnv() {
-  const envFile = path.join(import.meta.dir, ".env");
-  if (fs.existsSync(envFile)) {
-    const envContent = fs.readFileSync(envFile, "utf-8");
-    envContent.split("\n").forEach((line) => {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith("#")) {
-        const [key, ...valueParts] = trimmed.split("=");
-        const value = valueParts.join("=");
-        if (key && value) {
-          process.env[key.trim()] = value.trim();
-        }
-      }
-    });
+/**
+ * Load key=value pairs from a .env file without clobbering already-set
+ * environment variables. Strips matching surrounding single or double quotes.
+ */
+export function loadEnv(envFile: string = path.join(import.meta.dir, ".env")): void {
+  if (!fs.existsSync(envFile)) {
+    return;
+  }
+  const envContent = fs.readFileSync(envFile, "utf-8");
+  for (const line of envContent.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const eqIndex = trimmed.indexOf("=");
+    if (eqIndex <= 0) {
+      continue;
+    }
+    const key = trimmed.slice(0, eqIndex).trim();
+    let value = trimmed.slice(eqIndex + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = value;
+    }
   }
 }
 
-loadEnv();
-
-// Verify API key is loaded
-if (!process.env.ANTHROPIC_API_KEY) {
-  console.error("❌ ANTHROPIC_API_KEY not set. Check .env file.");
-  process.exit(1);
-}
-
 // Types
-interface Task {
+export interface Task {
   id: string;
   type: "code" | "design" | "architecture" | "test" | "deploy" | "docs";
   title: string;
@@ -56,7 +65,7 @@ interface Task {
   completedAt?: Date;
 }
 
-interface Agent {
+export interface Agent {
   id: string;
   name: string;
   persona: string;
@@ -66,7 +75,7 @@ interface Agent {
   currentTask?: string;
 }
 
-interface ProjectState {
+export interface ProjectState {
   name: string;
   deadline: Date;
   tasks: Task[];
@@ -75,12 +84,8 @@ interface ProjectState {
   updatedAt: Date;
 }
 
-// Global State
-let projectState: ProjectState = {
-  name: "Mission Control",
-  deadline: new Date("2026-03-19T22:00:00-04:00"), // EOD
-  tasks: [],
-  agents: [
+function createDefaultAgents(): Agent[] {
+  return [
     {
       id: "codex-dev",
       name: "Codex Dev",
@@ -113,24 +118,77 @@ let projectState: ProjectState = {
       model: "claude-opus-4-6",
       busy: false,
     },
-  ],
-  progress: 0,
-  updatedAt: new Date(),
-};
+  ];
+}
 
-// Initialize Anthropic
-const anthropic = new Anthropic({
-  apiKey: process.env.ANTHROPIC_API_KEY,
-});
+function createInitialState(): ProjectState {
+  return {
+    name: "Mission Control",
+    deadline: new Date("2026-03-19T22:00:00-04:00"),
+    tasks: [],
+    agents: createDefaultAgents(),
+    progress: 0,
+    updatedAt: new Date(),
+  };
+}
+
+// Global State
+let projectState: ProjectState = createInitialState();
+
+export function getProjectState(): ProjectState {
+  return projectState;
+}
+
+export function resetProjectState(): void {
+  projectState = createInitialState();
+}
+
+export function getCoreStateFile(): string {
+  if (process.env.AGENT_OS_STATE_DIR) {
+    return path.join(process.env.AGENT_OS_STATE_DIR, "agent-os-state.json");
+  }
+  return path.join(os.homedir(), ".hurleyus", "agent-os-state.json");
+}
+
+function createAnthropicClient(): Anthropic {
+  if (!process.env.ANTHROPIC_API_KEY) {
+    loadEnv();
+  }
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) {
+    throw new Error("ANTHROPIC_API_KEY not set. Export it or configure a local .env file.");
+  }
+  return new Anthropic({ apiKey });
+}
+
+export function extractTextBlocks(content: unknown): string {
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .filter(
+      (block): block is { type: "text"; text: string } =>
+        typeof block === "object" &&
+        block !== null &&
+        (block as { type?: unknown }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string"
+    )
+    .map((block) => block.text)
+    .join("\n");
+}
 
 // Core Functions
-async function executeTask(task: Task, agent: Agent): Promise<void> {
+export async function executeTask(
+  task: Task,
+  agent: Agent,
+  client?: Pick<Anthropic, "messages">
+): Promise<void> {
   console.log(`\n🚀 Agent ${agent.name} starting: ${task.title}`);
 
-  const agent_obj = projectState.agents.find((a) => a.id === agent.id);
-  if (agent_obj) {
-    agent_obj.busy = true;
-    agent_obj.currentTask = task.id;
+  const agentObj = projectState.agents.find((a) => a.id === agent.id);
+  if (agentObj) {
+    agentObj.busy = true;
+    agentObj.currentTask = task.id;
   }
 
   task.status = "running";
@@ -145,6 +203,7 @@ Deadline: ${task.deadline.toISOString()}
 Deliver concrete results. No fluff. Output must be actionable code, design, or analysis.`;
 
   try {
+    const anthropic = client ?? createAnthropicClient();
     const message = await anthropic.messages.create({
       model: agent.model,
       max_tokens: 4096,
@@ -156,36 +215,29 @@ Deliver concrete results. No fluff. Output must be actionable code, design, or a
       ],
     });
 
-    const result =
-      message.content[0].type === "text" ? message.content[0].text : "";
-
-    task.result = result;
+    task.result = extractTextBlocks(message.content);
     task.status = "completed";
     task.completedAt = new Date();
 
     console.log(`✅ ${agent.name} completed: ${task.title}`);
   } catch (error) {
     task.status = "failed";
-    task.error = (error as Error).message;
+    task.error = error instanceof Error ? error.message : String(error);
     task.completedAt = new Date();
 
     console.error(`❌ ${agent.name} failed: ${task.title}`);
     console.error(error);
   } finally {
-    if (agent_obj) {
-      agent_obj.busy = false;
-      agent_obj.currentTask = undefined;
+    if (agentObj) {
+      agentObj.busy = false;
+      agentObj.currentTask = undefined;
     }
   }
 
   saveState();
 }
 
-function getNextTask(): Task | undefined {
-  // Priority: critical > deadline soon > dependencies met > ready
-  const now = new Date();
-  const deadlineBuffer = 30 * 60 * 1000; // 30 min buffer
-
+export function getNextTask(): Task | undefined {
   const eligible = projectState.tasks.filter((t) => {
     if (t.status !== "pending") return false;
     if (t.dependencies.length > 0) {
@@ -206,11 +258,15 @@ function getNextTask(): Task | undefined {
   })[0];
 }
 
-function getAvailableAgent(taskType: Task["type"]): Agent | undefined {
+export function getAvailableAgent(taskType: Task["type"]): Agent | undefined {
   return projectState.agents.find((a) => a.types.includes(taskType) && !a.busy);
 }
 
-async function processQueue(): Promise<void> {
+function hasCapableAgent(taskType: Task["type"]): boolean {
+  return projectState.agents.some((a) => a.types.includes(taskType));
+}
+
+export async function processQueue(client?: Pick<Anthropic, "messages">): Promise<void> {
   console.log("\n📋 Processing task queue...");
 
   while (true) {
@@ -220,6 +276,14 @@ async function processQueue(): Promise<void> {
       break;
     }
 
+    if (!hasCapableAgent(task.type)) {
+      task.status = "blocked";
+      task.error = `No configured agent supports task type: ${task.type}`;
+      saveState();
+      console.error(`⚠️  Blocked task ${task.id}: ${task.error}`);
+      continue;
+    }
+
     const agent = getAvailableAgent(task.type);
     if (!agent) {
       console.log(`⏳ No available agent for ${task.type}. Waiting...`);
@@ -227,46 +291,52 @@ async function processQueue(): Promise<void> {
       continue;
     }
 
-    await executeTask(task, agent);
+    await executeTask(task, agent, client);
   }
 }
 
-function saveState(): void {
-  const stateFile = path.join(
-    process.env.HOME || "/tmp",
-    ".hurleyus",
-    "agent-os-state.json"
-  );
-  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-  fs.writeFileSync(stateFile, JSON.stringify(projectState, null, 2));
+export function saveState(): void {
+  const stateFile = getCoreStateFile();
+  projectState.updatedAt = new Date();
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(stateFile, JSON.stringify(projectState, null, 2), { mode: 0o600 });
 }
 
-function loadState(): void {
-  const stateFile = path.join(
-    process.env.HOME || "/tmp",
-    ".hurleyus",
-    "agent-os-state.json"
-  );
-  if (fs.existsSync(stateFile)) {
+export function loadState(): void {
+  const stateFile = getCoreStateFile();
+  if (!fs.existsSync(stateFile)) {
+    return;
+  }
+  try {
     const data = JSON.parse(fs.readFileSync(stateFile, "utf-8"));
+    if (typeof data !== "object" || data === null) {
+      return;
+    }
+    const rawTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const rawAgents = Array.isArray(data.agents) ? data.agents : projectState.agents;
     projectState = {
       ...projectState,
       ...data,
-      deadline: new Date(data.deadline),
-      tasks: data.tasks.map((t: any) => ({
+      deadline: data.deadline ? new Date(data.deadline) : projectState.deadline,
+      updatedAt: data.updatedAt ? new Date(data.updatedAt) : new Date(),
+      agents: rawAgents,
+      tasks: rawTasks.map((t: any) => ({
         ...t,
+        dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
         deadline: new Date(t.deadline),
         startedAt: t.startedAt ? new Date(t.startedAt) : undefined,
         completedAt: t.completedAt ? new Date(t.completedAt) : undefined,
       })),
     };
+  } catch (err) {
+    console.error("Failed to load core state file:", err instanceof Error ? err.message : String(err));
   }
 }
 
-function addTask(task: Omit<Task, "status" | "id">): Task {
+export function addTask(task: Omit<Task, "status" | "id">): Task {
   const newTask: Task = {
     ...task,
-    id: `task-${Date.now()}`,
+    id: `task-${Date.now()}-${nanoid(6)}`,
     status: "pending",
   };
   projectState.tasks.push(newTask);
@@ -274,10 +344,8 @@ function addTask(task: Omit<Task, "status" | "id">): Task {
   return newTask;
 }
 
-function getStatus(): void {
-  const completed = projectState.tasks.filter(
-    (t) => t.status === "completed"
-  ).length;
+export function getStatus(): void {
+  const completed = projectState.tasks.filter((t) => t.status === "completed").length;
   const total = projectState.tasks.length;
   const progress = total > 0 ? Math.round((completed / total) * 100) : 0;
 
@@ -309,6 +377,3 @@ function getStatus(): void {
     console.log(`  ${a.name}: ${status}`);
   });
 }
-
-// Export
-export { addTask, getStatus, processQueue, loadState, saveState };

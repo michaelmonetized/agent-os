@@ -1,71 +1,116 @@
 #!/usr/bin/env bun
 /**
  * Agent OS CLI - Manage tasks, agents, and orchestrator
- * 
+ *
  * Usage:
- *   bun cli.ts status              - Show current state
- *   bun cli.ts add-task <title>    - Add new task
- *   bun cli.ts run-orchestrator    - Start the orchestrator
- *   bun cli.ts spawn-agent <name>  - Spawn an agent
+ *   bun cli.ts status                  - Show current state
+ *   bun cli.ts add-task <title>        - Add new task
+ *   bun cli.ts run-orchestrator        - Start the orchestrator
+ *   bun cli.ts spawn-agent <name>      - Spawn an agent
+ *   bun cli.ts load-mission-control    - Load Phase 1 tasks
  */
 
-import * as fs from 'fs';
-import * as path from 'path';
-import { spawn, execSync } from 'child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { nanoid } from 'nanoid';
 
-const STATE_DIR = path.join(process.env.HOME!, '.hurleyus', 'agent-os');
-const STATE_FILE = path.join(STATE_DIR, 'state.json');
-
-function ensureStateDir() {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
+export interface CliTask {
+  id: string;
+  title: string;
+  description: string;
+  type: string;
+  priority: string;
+  assignee: string;
+  status: string;
+  deadline: string;
 }
 
-function loadState() {
-  if (fs.existsSync(STATE_FILE)) {
-    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'));
+export interface CliState {
+  tasks: CliTask[];
+  logs: string[];
+}
+
+const STATUS_ICONS: Record<string, string> = {
+  pending: '⏳',
+  running: '🔄',
+  completed: '✅',
+  failed: '❌',
+  blocked: '🚧',
+};
+
+export function getStateDir(): string {
+  return process.env.AGENT_OS_STATE_DIR || path.join(os.homedir(), '.hurleyus', 'agent-os');
+}
+
+export function getStateFile(): string {
+  return path.join(getStateDir(), 'state.json');
+}
+
+function ensureStateDir(): void {
+  fs.mkdirSync(getStateDir(), { recursive: true, mode: 0o700 });
+}
+
+export function loadState(): CliState {
+  const stateFile = getStateFile();
+  if (!fs.existsSync(stateFile)) {
+    return { tasks: [], logs: [] };
   }
-  return { tasks: [], logs: [] };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
+    return {
+      tasks: Array.isArray(parsed?.tasks) ? parsed.tasks : [],
+      logs: Array.isArray(parsed?.logs) ? parsed.logs : [],
+    };
+  } catch {
+    return { tasks: [], logs: [] };
+  }
 }
 
-function saveState(state: any) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+export function saveState(state: CliState): void {
+  ensureStateDir();
+  fs.writeFileSync(getStateFile(), JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
-function showStatus() {
+function getOrchestratorUrl(): string {
+  const host = process.env.AGENT_OS_HOST || '127.0.0.1';
+  const port = process.env.AGENT_OS_PORT || '9999';
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `ws://${formattedHost}:${port}`;
+}
+
+export function showStatus(): void {
   ensureStateDir();
   const state = loadState();
-  
+
   console.log('\n📊 Agent OS Status\n');
-  console.log(`Tasks:`);
-  console.log(`  ⏳ Pending: ${state.tasks.filter((t: any) => t.status === 'pending').length}`);
-  console.log(`  🔄 Running: ${state.tasks.filter((t: any) => t.status === 'running').length}`);
-  console.log(`  ✅ Completed: ${state.tasks.filter((t: any) => t.status === 'completed').length}`);
-  console.log(`  ❌ Failed: ${state.tasks.filter((t: any) => t.status === 'failed').length}`);
-  
-  console.log(`\nRecent Tasks:`);
-  state.tasks.slice(-5).forEach((task: any) => {
-    const status = {
-      pending: '⏳',
-      running: '🔄',
-      completed: '✅',
-      failed: '❌'
-    }[task.status];
-    console.log(`  ${status} ${task.title} (${task.id.slice(0, 8)})`);
+  console.log('Tasks:');
+  console.log(`  ⏳ Pending: ${state.tasks.filter((t) => t?.status === 'pending').length}`);
+  console.log(`  🔄 Running: ${state.tasks.filter((t) => t?.status === 'running').length}`);
+  console.log(`  ✅ Completed: ${state.tasks.filter((t) => t?.status === 'completed').length}`);
+  console.log(`  ❌ Failed: ${state.tasks.filter((t) => t?.status === 'failed').length}`);
+
+  console.log('\nRecent Tasks:');
+  state.tasks.slice(-5).forEach((task) => {
+    const icon = STATUS_ICONS[task?.status] ?? '❓';
+    const shortId = typeof task?.id === 'string' ? task.id.slice(0, 8) : 'unknown';
+    console.log(`  ${icon} ${task?.title ?? 'Untitled'} (${shortId})`);
   });
-  
-  console.log(`\nRecent Logs:`);
-  state.logs.slice(-3).forEach((log: string) => {
-    console.log(`  ${log.slice(0, 80)}`);
+
+  console.log('\nRecent Logs:');
+  state.logs.slice(-3).forEach((log) => {
+    console.log(`  ${String(log).slice(0, 80)}`);
   });
   console.log('');
 }
 
-function addTask(title: string) {
+export function addTask(title: string): CliTask {
   ensureStateDir();
   const state = loadState();
-  
-  const task = {
-    id: Math.random().toString(36).slice(2, 10),
+
+  const task: CliTask = {
+    id: nanoid(8),
     title,
     description: `Execute: ${title}`,
     type: 'code',
@@ -74,47 +119,70 @@ function addTask(title: string) {
     status: 'pending',
     deadline: new Date(Date.now() + 3600000).toISOString(),
   };
-  
+
   state.tasks.push(task);
   state.logs.push(`[${new Date().toISOString()}] Task added: ${title}`);
   saveState(state);
-  
+
   console.log(`✅ Task added: ${title} (${task.id})`);
+  return task;
 }
 
-function runOrchestrator() {
+function runOrchestrator(): void {
+  const url = getOrchestratorUrl();
   console.log('🚀 Starting Agent OS Orchestrator...');
-  console.log('Listening on ws://localhost:9999\n');
-  
-  // Run orchestrator in this process
-  execSync('bun run orchestrator.ts', { cwd: __dirname, stdio: 'inherit' });
-}
+  console.log(`Listening on ${url}\n`);
 
-function spawnAgent(name: string) {
-  console.log(`🤖 Spawning agent: ${name}`);
-  
-  // Spawn agent as separate process
-  const agent = spawn('bun', ['run', 'agent-client.ts', name, 'ws://localhost:9999'], {
-    cwd: __dirname,
+  const result = spawnSync('bun', ['run', 'orchestrator.ts'], {
+    cwd: import.meta.dir,
     stdio: 'inherit',
   });
-  
+  if (result.error) {
+    console.error('Failed to start orchestrator:', result.error.message);
+    process.exit(1);
+  }
+  if (result.status !== null && result.status !== 0) {
+    process.exit(result.status);
+  }
+}
+
+function spawnAgent(name: string): void {
+  const url = getOrchestratorUrl();
+  console.log(`🤖 Spawning agent: ${name}`);
+
+  const agent = spawn('bun', ['run', 'agent-client.ts', name, url], {
+    cwd: import.meta.dir,
+    stdio: 'inherit',
+  });
+
+  agent.on('error', (err) => {
+    console.error(`Failed to spawn agent ${name}:`, err.message);
+    process.exit(1);
+  });
+
   agent.on('exit', (code) => {
     console.log(`Agent ${name} exited with code ${code}`);
+    if (code && code !== 0) {
+      process.exit(code);
+    }
   });
 }
 
-function loadMissionControlTasks() {
+export function loadMissionControlTasks(): CliTask[] {
   ensureStateDir();
   const state = loadState();
-  
-  const tasks = [
+  const deadline = new Date(Date.now() + 3600000).toISOString();
+
+  const tasks: CliTask[] = [
     {
       id: 'mc-convex',
       title: 'Deploy Convex Backend',
       description: 'cd ~/Projects/hurley-mission-control && convex deploy',
       type: 'deploy',
       priority: 'critical',
+      assignee: 'codex-dev',
+      status: 'pending',
+      deadline,
     },
     {
       id: 'mc-web',
@@ -122,6 +190,9 @@ function loadMissionControlTasks() {
       description: 'cd ~/Projects/hurley-mission-control/apps/web && bun run build',
       type: 'code',
       priority: 'critical',
+      assignee: 'codex-dev',
+      status: 'pending',
+      deadline,
     },
     {
       id: 'mc-vercel',
@@ -129,6 +200,9 @@ function loadMissionControlTasks() {
       description: 'cd ~/Projects/hurley-mission-control && vercel deploy --prod',
       type: 'deploy',
       priority: 'critical',
+      assignee: 'codex-dev',
+      status: 'pending',
+      deadline,
     },
     {
       id: 'mc-test',
@@ -136,39 +210,26 @@ function loadMissionControlTasks() {
       description: 'echo "Testing live deployment..." && curl https://hurley-mission-control.vercel.app',
       type: 'test',
       priority: 'high',
+      assignee: 'qa-auditor',
+      status: 'pending',
+      deadline,
     },
   ];
-  
-  state.tasks = [...state.tasks.filter((t: any) => !t.id.startsWith('mc-')), ...tasks];
+
+  state.tasks = [
+    ...state.tasks.filter((t) => !(typeof t?.id === 'string' && t.id.startsWith('mc-'))),
+    ...tasks,
+  ];
   state.logs.push(`[${new Date().toISOString()}] Loaded Mission Control tasks`);
   saveState(state);
-  
+
   console.log('✅ Loaded Mission Control Phase 1 tasks');
-  tasks.forEach(t => console.log(`  - ${t.title}`));
+  tasks.forEach((t) => console.log(`  - ${t.title}`));
+  return tasks;
 }
 
-// Main CLI
-const command = process.argv[2];
-
-switch (command) {
-  case 'status':
-    showStatus();
-    break;
-  case 'add-task':
-    addTask(process.argv[3] || 'Untitled Task');
-    break;
-  case 'run-orchestrator':
-    runOrchestrator();
-    break;
-  case 'spawn-agent':
-    spawnAgent(process.argv[3] || 'agent-1');
-    break;
-  case 'load-mission-control':
-    loadMissionControlTasks();
-    break;
-  case 'help':
-  default:
-    console.log(`
+function showHelp(): void {
+  console.log(`
 HurleyUS Agent OS CLI
 
 Usage:
@@ -184,5 +245,34 @@ Example workflow:
   2. bun cli.ts spawn-agent codex-dev     # Start in another terminal
   3. bun cli.ts load-mission-control      # Load tasks
   4. bun cli.ts status                    # Check progress
-    `);
+  `);
+}
+
+if (import.meta.main) {
+  const command = process.argv[2];
+
+  switch (command) {
+    case 'status':
+      showStatus();
+      break;
+    case 'add-task': {
+      const title = process.argv.slice(3).join(' ').trim() || 'Untitled Task';
+      addTask(title);
+      break;
+    }
+    case 'run-orchestrator':
+      runOrchestrator();
+      break;
+    case 'spawn-agent':
+      spawnAgent(process.argv[3] || 'agent-1');
+      break;
+    case 'load-mission-control':
+      loadMissionControlTasks();
+      break;
+    case 'help':
+    case '--help':
+    case '-h':
+    default:
+      showHelp();
+  }
 }

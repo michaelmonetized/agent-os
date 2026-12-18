@@ -2,7 +2,8 @@
 
 set -euo pipefail
 
-cd ~/.openclaw/workspace/agent-os
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+cd -- "$SCRIPT_DIR"
 
 echo "🚀 HurleyUS Agent OS — Startup"
 echo "================================"
@@ -25,5 +26,5 @@ echo ""
 
 # Ask to run
 echo "🔥 Ready to start task processing."
-echo "   Run: bun cli.ts run"
+echo "   Run: bun cli.ts run-orchestrator"
 echo ""
