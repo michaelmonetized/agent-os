@@ -293,6 +293,33 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
       await handle.close();
     }
   });
+  test('subscribeOrchestratorState notifies on mutations and stays silent when idle', async () => {
+    let calls = 0;
+    const unsub = orchestrator.subscribeOrchestratorState(() => {
+      calls += 1;
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      expect(calls).toBe(0);
+
+      orchestrator.addTask({
+        type: 'code',
+        title: 'Notify check',
+        description: 'echo ok',
+        deadline: new Date().toISOString(),
+        priority: 'medium',
+        assignee: 'auto',
+      });
+      expect(calls).toBeGreaterThan(0);
+
+      const afterAdd = calls;
+      await new Promise((r) => setTimeout(r, 60));
+      expect(calls).toBe(afterAdd);
+    } finally {
+      unsub();
+    }
+  });
+
   test('refuses non-loopback bind without AGENT_OS_TOKEN and parses port 0 cleanly', () => {
     expect(() => orchestrator.startWebSocketServer({ host: '0.0.0.0', port: 0, token: '' })).toThrow(
       'Refusing to bind non-loopback'

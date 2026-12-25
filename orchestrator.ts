@@ -8,8 +8,6 @@
  * - Optional OpenClaw integration (configured via OPENCLAW_GATEWAY, default ws://127.0.0.1:18789)
  */
 
-import React, { useState, useEffect } from 'react';
-import { render, Box, Text } from 'ink';
 import { WebSocket, WebSocketServer } from 'ws';
 import { nanoid } from 'nanoid';
 import * as crypto from 'node:crypto';
@@ -83,6 +81,26 @@ let taskQueue: Task[] = [];
 let agents: Map<string, Agent> = new Map();
 let activeSessions: Map<string, AgentSession> = new Map();
 let logs: string[] = [];
+
+type OrchestratorStateListener = () => void;
+const stateListeners = new Set<OrchestratorStateListener>();
+
+export function subscribeOrchestratorState(listener: OrchestratorStateListener): () => void {
+  stateListeners.add(listener);
+  return () => {
+    stateListeners.delete(listener);
+  };
+}
+
+function notifyStateChange(): void {
+  for (const listener of stateListeners) {
+    try {
+      listener();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
 
 export function getStatePaths() {
   const stateDir =
@@ -177,6 +195,7 @@ export function resetOrchestratorState(): void {
   agents = new Map();
   activeSessions = new Map();
   logs = [];
+  notifyStateChange();
 }
 
 export function getOrchestratorSnapshot() {
@@ -198,10 +217,12 @@ export function loadState(): void {
     const data = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
     taskQueue = Array.isArray(data?.tasks) ? data.tasks : [];
     logs = Array.isArray(data?.logs) ? data.logs : [];
+    notifyStateChange();
   } catch (err) {
     addLog(`Failed to parse state file; starting with empty queue (${err instanceof Error ? err.message : String(err)})`);
     taskQueue = [];
     logs = [];
+    notifyStateChange();
   }
 }
 
@@ -232,6 +253,7 @@ export function addLog(message: string): void {
     logs.splice(0, logs.length - 500);
   }
   console.error(entry);
+  notifyStateChange();
 }
 
 // Session transcript (streamed directly to disk with bounded in-RAM tail)
@@ -327,93 +349,10 @@ export function updateTaskStatus(taskId: string, status: Task['status'], detail?
     }
     if (status === 'running') task.startedAt = new Date();
     if (status === 'completed' || status === 'failed') task.completedAt = new Date();
+    notifyStateChange();
   }
   saveState();
 }
-
-// Ink UI Components (pure React.createElement so orchestrator.ts stays valid .ts)
-const TaskQueueView: React.FC<{ tasks: Task[] }> = ({ tasks }) => {
-  const pending = tasks.filter((t) => t.status === 'pending').length;
-  const running = tasks.filter((t) => t.status === 'running').length;
-  const completed = tasks.filter((t) => t.status === 'completed').length;
-  const failed = tasks.filter((t) => t.status === 'failed').length;
-  const active = tasks.filter((t) => t.status === 'pending' || t.status === 'running').slice(0, 3);
-
-  return React.createElement(
-    Box,
-    { flexDirection: 'column', marginBottom: 1 },
-    React.createElement(Text, { color: 'cyan' }, '📋 Task Queue'),
-    React.createElement(
-      Text,
-      null,
-      `  ⏳ Pending: ${pending} | 🔄 Running: ${running} | ✅ Completed: ${completed} | ❌ Failed: ${failed}`
-    ),
-    ...active.map((task) =>
-      React.createElement(
-        Text,
-        { key: task.id, color: task.status === 'running' ? 'yellow' : 'gray' },
-        `${task.status === 'running' ? '▶ ' : '  '}${task.title.slice(0, 40)}`
-      )
-    )
-  );
-};
-
-const AgentPoolView: React.FC<{ agents: Map<string, Agent> }> = ({ agents: pool }) => {
-  return React.createElement(
-    Box,
-    { flexDirection: 'column', marginBottom: 1 },
-    React.createElement(Text, { color: 'magenta' }, '👥 Agent Pool'),
-    ...Array.from(pool.values()).map((agent) =>
-      React.createElement(
-        Text,
-        { key: agent.id, color: agent.busy ? 'green' : 'gray' },
-        `${agent.busy ? '● ' : '○ '}${agent.name}${agent.currentTask ? ` (${agent.currentTask.slice(0, 20)})` : ''}`
-      )
-    )
-  );
-};
-
-const LogViewerView: React.FC<{ logs: string[] }> = ({ logs: entries }) => {
-  const recentLogs = entries.slice(-5);
-  return React.createElement(
-    Box,
-    { flexDirection: 'column', marginBottom: 1 },
-    React.createElement(Text, { color: 'white' }, '📜 Recent Logs'),
-    ...recentLogs.map((log, i) =>
-      React.createElement(Text, { key: i, color: 'gray' }, log.slice(0, 80))
-    )
-  );
-};
-
-export const OrchestratorUI: React.FC<{ host: string; port: number; openclawWs: string }> = ({
-  host,
-  port,
-  openclawWs,
-}) => {
-  const [state, setState] = useState({ taskQueue, agents, logs });
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setState({ taskQueue: [...taskQueue], agents: new Map(agents), logs: [...logs] });
-    }, 500);
-    return () => clearInterval(interval);
-  }, []);
-
-  return React.createElement(
-    Box,
-    { flexDirection: 'column', padding: 1 },
-    React.createElement(Text, { color: 'blue', bold: true }, '🚀 HurleyUS Agent OS'),
-    React.createElement(
-      Box,
-      { marginBottom: 1 },
-      React.createElement(Text, { color: 'gray' }, `ws://${host}:${port} | OpenClaw: ${openclawWs}`)
-    ),
-    React.createElement(TaskQueueView, { tasks: state.taskQueue }),
-    React.createElement(AgentPoolView, { agents: state.agents }),
-    React.createElement(LogViewerView, { logs: state.logs }),
-    React.createElement(Text, { color: 'green' }, 'Ready to execute. Awaiting task assignments.')
-  );
-};
 
 // Dispatch task to agent
 export function dispatchTask(agentId: string, task: Task): boolean {
@@ -679,13 +618,10 @@ if (import.meta.main) {
   loadState();
   const handle = startWebSocketServer();
 
-  render(
-    React.createElement(OrchestratorUI, {
-      host: handle.host,
-      port: handle.port,
-      openclawWs,
-    })
-  );
+  if (process.env.AGENT_OS_HEADLESS !== '1') {
+    const { mountOrchestratorUI } = await import('./orchestrator-ui.ts');
+    mountOrchestratorUI(handle.host, handle.port, openclawWs);
+  }
 
   addLog('Agent OS ready. Awaiting agent connections and task assignments.');
 

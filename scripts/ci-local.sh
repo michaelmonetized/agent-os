@@ -237,6 +237,7 @@ check_syntax_and_types() {
     cli.ts
     agent-client.ts
     orchestrator.ts
+    orchestrator-ui.ts
     mission-control-tasks.ts
     tests/agent-os.test.ts
   )
