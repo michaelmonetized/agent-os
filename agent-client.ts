@@ -60,15 +60,34 @@ export function buildWebSocketUrl(baseUrl: string, agentName: string): string {
 }
 
 /**
+ * Determine zsh spawn arguments.
+ * Defaults to non-interactive (`-c`) because child stdio is piped (no TTY) and
+ * `buildShellCommand` sources `~/.zshrc` at most once. Set
+ * `AGENT_OS_INTERACTIVE_SHELL=1` to opt into interactive (`-i -c`) mode.
+ */
+export function getShellSpawnArgs(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  return env.AGENT_OS_INTERACTIVE_SHELL === '1'
+    ? ['-i', '-c', command]
+    : ['-c', command];
+}
+
+/**
  * Build the zsh script executed for a dispatched task.
  * Metadata (`AGENT_NAME`, `TASK_ID`, `SESSION_ID`) are read strictly from child
  * environment variables passed to `spawn()` — never interpolated into shell source.
+ * Sources `~/.zshrc` at most once (skipped if already interactive or when
+ * `AGENT_OS_SKIP_ZSHRC=1`).
  * Auto-commit/push is opt-in via `AGENT_OS_AUTO_COMMIT=1` and only runs on exit 0.
  * Preserves and exits with the task's actual exit status.
  */
 export function buildShellCommand(description: string): string {
   return `
-    [ -f ~/.zshrc ] && source ~/.zshrc
+    if [ "\${AGENT_OS_SKIP_ZSHRC:-0}" != "1" ] && [[ ! -o interactive ]]; then
+      [ -f ~/.zshrc ] && source ~/.zshrc
+    fi
 
     # Load HurleyUS context if available
     [ -f ~/.hurleyus/GOALS ] && source ~/.hurleyus/GOALS
@@ -147,7 +166,7 @@ function startAgentClient() {
       '',
     ];
 
-    const shell = spawn('zsh', ['-i', '-c', buildShellCommand(task.description)], {
+    const shell = spawn('zsh', getShellSpawnArgs(buildShellCommand(task.description)), {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,

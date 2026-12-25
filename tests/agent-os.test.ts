@@ -10,6 +10,7 @@ import { defineMissionControlTasks } from '../mission-control-tasks.ts';
 import {
   buildShellCommand,
   buildWebSocketUrl,
+  getShellSpawnArgs,
   isSafeSessionId as clientIsSafeSessionId,
   resolveSafeTranscriptPath,
 } from '../agent-client.ts';
@@ -181,13 +182,22 @@ describe('agent-client.ts safety helpers', () => {
     expect(() => buildWebSocketUrl('http://127.0.0.1:9999', 'dev')).toThrow('Unsupported');
   });
 
-  test('buildShellCommand uses env vars, gates auto-commit, and preserves exit code', () => {
+  test('buildShellCommand uses env vars, gates auto-commit, avoids double-sourcing, and preserves exit code', () => {
     const script = buildShellCommand('echo ok');
     expect(script).toContain('task_status=$?');
     expect(script).toContain('exit "$task_status"');
     expect(script).toContain('AGENT_OS_AUTO_COMMIT:-0');
     expect(script).toContain('[$AGENT_NAME] $TASK_ID');
     expect(script).toContain('[ -f ~/.zshrc ] && source ~/.zshrc');
+    expect(script).toContain('AGENT_OS_SKIP_ZSHRC:-0');
+    expect(script).toContain('[[ ! -o interactive ]]');
+
+    expect(getShellSpawnArgs('echo ok', {})).toEqual(['-c', 'echo ok']);
+    expect(getShellSpawnArgs('echo ok', { AGENT_OS_INTERACTIVE_SHELL: '1' })).toEqual([
+      '-i',
+      '-c',
+      'echo ok',
+    ]);
   });
 });
 
