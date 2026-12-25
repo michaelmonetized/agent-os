@@ -92,6 +92,41 @@ describe('core.ts (offline state, queue, and loadEnv)', () => {
     expect(updated?.error).toContain('No configured agent supports task type: docs');
   });
 
+  test('loadState and processQueue recover stale busy agents instead of spinning forever', async () => {
+    const t = core.addTask({
+      type: 'test',
+      title: 'Recoverable task',
+      description: 'verify recovery',
+      deadline: new Date('2026-12-31T00:00:00Z'),
+      priority: 'high',
+      assignee: 'qa-auditor',
+      dependencies: [],
+    });
+    // Simulate a process crash leaving the only qa agent busy and task running
+    const qa = core.getProjectState().agents.find((a) => a.id === 'qa-auditor')!;
+    qa.busy = true;
+    qa.currentTask = t.id;
+    t.status = 'running';
+    core.saveState();
+
+    core.resetProjectState();
+    core.loadState();
+    expect(core.getProjectState().agents.find((a) => a.id === 'qa-auditor')?.busy).toBe(false);
+    expect(core.getProjectState().tasks.find((x) => x.id === t.id)?.status).toBe('pending');
+
+    // Also test in-memory stale busy recovery directly inside processQueue
+    core.getProjectState().agents.find((a) => a.id === 'qa-auditor')!.busy = true;
+    const mockClient = {
+      messages: {
+        create: async () => ({ content: [{ type: 'text', text: 'recovered-ok' }] }),
+      },
+    } as any;
+    await core.processQueue(mockClient);
+    const done = core.getProjectState().tasks.find((x) => x.id === t.id);
+    expect(done?.status).toBe('completed');
+    expect(done?.result).toBe('recovered-ok');
+  });
+
   test('extractTextBlocks joins text blocks and ignores non-text blocks', () => {
     expect(core.extractTextBlocks([])).toBe('');
     expect(

@@ -150,6 +150,8 @@ export function getCoreStateFile(): string {
   return path.join(os.homedir(), ".hurleyus", "agent-os-state.json");
 }
 
+let cachedAnthropic: { apiKey: string; client: Anthropic } | undefined;
+
 function createAnthropicClient(): Anthropic {
   if (!process.env.ANTHROPIC_API_KEY) {
     loadEnv();
@@ -158,7 +160,12 @@ function createAnthropicClient(): Anthropic {
   if (!apiKey) {
     throw new Error("ANTHROPIC_API_KEY not set. Export it or configure a local .env file.");
   }
-  return new Anthropic({ apiKey });
+  if (cachedAnthropic && cachedAnthropic.apiKey === apiKey) {
+    return cachedAnthropic.client;
+  }
+  const client = new Anthropic({ apiKey });
+  cachedAnthropic = { apiKey, client };
+  return client;
 }
 
 export function extractTextBlocks(content: unknown): string {
@@ -238,24 +245,44 @@ Deliver concrete results. No fluff. Output must be actionable code, design, or a
 }
 
 export function getNextTask(): Task | undefined {
-  const eligible = projectState.tasks.filter((t) => {
-    if (t.status !== "pending") return false;
-    if (t.dependencies.length > 0) {
-      const depsReady = t.dependencies.every((dep) => {
-        const depTask = projectState.tasks.find((d) => d.id === dep);
-        return depTask?.status === "completed";
-      });
-      if (!depsReady) return false;
+  const completedIds = new Set<string>();
+  for (const t of projectState.tasks) {
+    if (t.status === "completed") {
+      completedIds.add(t.id);
     }
-    return true;
-  });
+  }
 
-  return eligible.sort((a, b) => {
-    // Sort by: critical > time until deadline
-    if (a.priority === "critical" && b.priority !== "critical") return -1;
-    if (a.priority !== "critical" && b.priority === "critical") return 1;
-    return a.deadline.getTime() - b.deadline.getTime();
-  })[0];
+  let best: Task | undefined;
+  let bestDeadline = Infinity;
+  let bestCritical = false;
+
+  for (const t of projectState.tasks) {
+    if (t.status !== "pending") continue;
+    if (t.dependencies.length > 0) {
+      let depsReady = true;
+      for (const dep of t.dependencies) {
+        if (!completedIds.has(dep)) {
+          depsReady = false;
+          break;
+        }
+      }
+      if (!depsReady) continue;
+    }
+
+    const isCritical = t.priority === "critical";
+    const deadlineMs = t.deadline.getTime();
+    if (
+      !best ||
+      (isCritical && !bestCritical) ||
+      (isCritical === bestCritical && deadlineMs < bestDeadline)
+    ) {
+      best = t;
+      bestCritical = isCritical;
+      bestDeadline = deadlineMs;
+    }
+  }
+
+  return best;
 }
 
 export function getAvailableAgent(taskType: Task["type"]): Agent | undefined {
@@ -286,6 +313,17 @@ export async function processQueue(client?: Pick<Anthropic, "messages">): Promis
 
     const agent = getAvailableAgent(task.type);
     if (!agent) {
+      const hasRunningTask = projectState.tasks.some((t) => t.status === "running");
+      if (!hasRunningTask) {
+        // Recover from stale busy flags instead of spinning forever in a 2s polling loop
+        for (const a of projectState.agents) {
+          if (a.types.includes(task.type) && a.busy) {
+            a.busy = false;
+            a.currentTask = undefined;
+          }
+        }
+        continue;
+      }
       console.log(`⏳ No available agent for ${task.type}. Waiting...`);
       await new Promise((resolve) => setTimeout(resolve, 2000));
       continue;
@@ -319,9 +357,15 @@ export function loadState(): void {
       ...data,
       deadline: data.deadline ? new Date(data.deadline) : projectState.deadline,
       updatedAt: data.updatedAt ? new Date(data.updatedAt) : new Date(),
-      agents: rawAgents,
+      // Clear stale busy flags from prior processes so processQueue cannot deadlock on restart
+      agents: rawAgents.map((a: any) => ({
+        ...a,
+        busy: false,
+        currentTask: undefined,
+      })),
       tasks: rawTasks.map((t: any) => ({
         ...t,
+        status: t.status === "running" ? "pending" : t.status,
         dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
         deadline: new Date(t.deadline),
         startedAt: t.startedAt ? new Date(t.startedAt) : undefined,
@@ -333,14 +377,19 @@ export function loadState(): void {
   }
 }
 
-export function addTask(task: Omit<Task, "status" | "id">): Task {
+export function addTask(
+  task: Omit<Task, "status" | "id">,
+  options?: { persist?: boolean }
+): Task {
   const newTask: Task = {
     ...task,
     id: `task-${Date.now()}-${nanoid(6)}`,
     status: "pending",
   };
   projectState.tasks.push(newTask);
-  saveState();
+  if (options?.persist !== false) {
+    saveState();
+  }
   return newTask;
 }
 

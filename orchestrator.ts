@@ -78,9 +78,14 @@ const AGENT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 let taskQueue: Task[] = [];
+let taskById: Map<string, Task> = new Map();
 let agents: Map<string, Agent> = new Map();
 let activeSessions: Map<string, AgentSession> = new Map();
 let logs: string[] = [];
+let ensuredStateDir: string | undefined;
+let stateSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let stateDirty = false;
+const STATE_SAVE_DEBOUNCE_MS = 25;
 
 type OrchestratorStateListener = () => void;
 const stateListeners = new Set<OrchestratorStateListener>();
@@ -114,8 +119,11 @@ export function getStatePaths() {
 
 function ensureStateDirs(): ReturnType<typeof getStatePaths> {
   const paths = getStatePaths();
-  fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+  if (ensuredStateDir !== paths.stateDir || !fs.existsSync(paths.sessionsDir)) {
+    fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    ensuredStateDir = paths.stateDir;
+  }
   return paths;
 }
 
@@ -187,11 +195,42 @@ export function truncateTaskDetail(detail: string, maxBytes: number = MAX_TASK_D
   return `[... truncated ${dropped} earlier bytes ...]\n${buf.subarray(buf.length - maxBytes).toString('utf8')}`;
 }
 
+export function flushPendingStateSave(): void {
+  if (stateSaveTimer !== undefined) {
+    clearTimeout(stateSaveTimer);
+    stateSaveTimer = undefined;
+  }
+  if (stateDirty) {
+    saveState();
+  }
+}
+
+function scheduleSaveState(): void {
+  stateDirty = true;
+  if (stateSaveTimer !== undefined) {
+    return;
+  }
+  stateSaveTimer = setTimeout(() => {
+    stateSaveTimer = undefined;
+    if (stateDirty) {
+      saveState();
+    }
+  }, STATE_SAVE_DEBOUNCE_MS);
+  stateSaveTimer.unref?.();
+}
+
 export function resetOrchestratorState(): void {
+  if (stateSaveTimer !== undefined) {
+    clearTimeout(stateSaveTimer);
+    stateSaveTimer = undefined;
+  }
+  stateDirty = false;
+  ensuredStateDir = undefined;
   for (const session of activeSessions.values()) {
     closeSessionFd(session);
   }
   taskQueue = [];
+  taskById = new Map();
   agents = new Map();
   activeSessions = new Map();
   logs = [];
@@ -216,11 +255,13 @@ export function loadState(): void {
   try {
     const data = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
     taskQueue = Array.isArray(data?.tasks) ? data.tasks : [];
+    taskById = new Map(taskQueue.map((t) => [t.id, t]));
     logs = Array.isArray(data?.logs) ? data.logs : [];
     notifyStateChange();
   } catch (err) {
     addLog(`Failed to parse state file; starting with empty queue (${err instanceof Error ? err.message : String(err)})`);
     taskQueue = [];
+    taskById = new Map();
     logs = [];
     notifyStateChange();
   }
@@ -228,6 +269,11 @@ export function loadState(): void {
 
 // Save state
 export function saveState(): void {
+  if (stateSaveTimer !== undefined) {
+    clearTimeout(stateSaveTimer);
+    stateSaveTimer = undefined;
+  }
+  stateDirty = false;
   const { stateFile } = ensureStateDirs();
   fs.writeFileSync(
     stateFile,
@@ -324,13 +370,15 @@ function flushAndCloseSession(sessionId: string, status: 'completed' | 'failed')
 // Task queue management
 export function addTask(task: Omit<Task, 'id' | 'status'>): string {
   const id = nanoid();
-  taskQueue.push({
+  const created: Task = {
     ...task,
     id,
     status: 'pending',
-  });
+  };
+  taskQueue.push(created);
+  taskById.set(id, created);
   addLog(`Task added: ${task.title} (${id.slice(0, 8)})`);
-  saveState();
+  scheduleSaveState();
   return id;
 }
 
@@ -339,19 +387,24 @@ export function getNextTask(): Task | undefined {
 }
 
 export function updateTaskStatus(taskId: string, status: Task['status'], detail?: string): void {
-  const task = taskQueue.find((t) => t.id === taskId);
-  if (task) {
-    task.status = status;
-    if (status === 'failed' && detail !== undefined) {
-      task.error = truncateTaskDetail(detail);
-    } else if (detail !== undefined) {
-      task.result = truncateTaskDetail(detail);
-    }
-    if (status === 'running') task.startedAt = new Date();
-    if (status === 'completed' || status === 'failed') task.completedAt = new Date();
-    notifyStateChange();
+  const task = taskById.get(taskId);
+  if (!task) {
+    return;
   }
-  saveState();
+  // Skip redundant writes (e.g., agent echoing task_start right after dispatchTask)
+  if (task.status === status && detail === undefined) {
+    return;
+  }
+  task.status = status;
+  if (status === 'failed' && detail !== undefined) {
+    task.error = truncateTaskDetail(detail);
+  } else if (detail !== undefined) {
+    task.result = truncateTaskDetail(detail);
+  }
+  if (status === 'running') task.startedAt = new Date();
+  if (status === 'completed' || status === 'failed') task.completedAt = new Date();
+  notifyStateChange();
+  scheduleSaveState();
 }
 
 // Dispatch task to agent
@@ -597,6 +650,7 @@ export function startWebSocketServer(options: ServerStartOptions = {}): Orchestr
 
   const close = () =>
     new Promise<void>((resolve) => {
+      flushPendingStateSave();
       for (const session of activeSessions.values()) {
         closeSessionFd(session);
       }

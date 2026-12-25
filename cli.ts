@@ -80,16 +80,46 @@ function getOrchestratorUrl(): string {
   return `ws://${formattedHost}:${port}`;
 }
 
+const MAX_CLI_LOGS = 500;
+
+function appendCliLog(state: CliState, message: string): void {
+  state.logs.push(`[${new Date().toISOString()}] ${message}`);
+  if (state.logs.length > MAX_CLI_LOGS) {
+    state.logs.splice(0, state.logs.length - MAX_CLI_LOGS);
+  }
+}
+
 export function showStatus(): void {
   ensureStateDir();
   const state = loadState();
 
+  let pending = 0;
+  let running = 0;
+  let completed = 0;
+  let failed = 0;
+  for (const t of state.tasks) {
+    switch (t?.status) {
+      case 'pending':
+        pending += 1;
+        break;
+      case 'running':
+        running += 1;
+        break;
+      case 'completed':
+        completed += 1;
+        break;
+      case 'failed':
+        failed += 1;
+        break;
+    }
+  }
+
   console.log('\n📊 Agent OS Status\n');
   console.log('Tasks:');
-  console.log(`  ⏳ Pending: ${state.tasks.filter((t) => t?.status === 'pending').length}`);
-  console.log(`  🔄 Running: ${state.tasks.filter((t) => t?.status === 'running').length}`);
-  console.log(`  ✅ Completed: ${state.tasks.filter((t) => t?.status === 'completed').length}`);
-  console.log(`  ❌ Failed: ${state.tasks.filter((t) => t?.status === 'failed').length}`);
+  console.log(`  ⏳ Pending: ${pending}`);
+  console.log(`  🔄 Running: ${running}`);
+  console.log(`  ✅ Completed: ${completed}`);
+  console.log(`  ❌ Failed: ${failed}`);
 
   console.log('\nRecent Tasks:');
   state.tasks.slice(-5).forEach((task) => {
@@ -121,7 +151,7 @@ export function addTask(title: string): CliTask {
   };
 
   state.tasks.push(task);
-  state.logs.push(`[${new Date().toISOString()}] Task added: ${title}`);
+  appendCliLog(state, `Task added: ${title}`);
   saveState(state);
 
   console.log(`✅ Task added: ${title} (${task.id})`);
@@ -220,7 +250,7 @@ export function loadMissionControlTasks(): CliTask[] {
     ...state.tasks.filter((t) => !(typeof t?.id === 'string' && t.id.startsWith('mc-'))),
     ...tasks,
   ];
-  state.logs.push(`[${new Date().toISOString()}] Loaded Mission Control tasks`);
+  appendCliLog(state, 'Loaded Mission Control tasks');
   saveState(state);
 
   console.log('✅ Loaded Mission Control Phase 1 tasks');
