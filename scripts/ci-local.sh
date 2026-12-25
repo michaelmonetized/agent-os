@@ -49,22 +49,6 @@ die_usage() {
 
 bootstrap_path() {
   local new_path="" entry
-  local -a preferred=(
-    "$HOME/.local/bin"
-    "$HOME/.vite-plus/bin"
-    "$HOME/.bun/bin"
-    "$HOME/.cargo/bin"
-    "$HOME/.local/share/pnpm"
-    "$HOME/.local/share/mise/shims"
-  )
-  for entry in "${preferred[@]}"; do
-    if [[ -d "$entry" ]]; then
-      case ":${new_path}:" in
-        *":$entry:"*) ;;
-        *) new_path="${new_path:+$new_path:}$entry" ;;
-      esac
-    fi
-  done
   local -a old_entries=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
@@ -74,7 +58,39 @@ bootstrap_path() {
       *) new_path="${new_path:+$new_path:}$entry" ;;
     esac
   done
+  local -a fallback=(
+    "$HOME/.local/bin"
+    "$HOME/.vite-plus/bin"
+    "$HOME/.bun/bin"
+    "$HOME/.cargo/bin"
+    "$HOME/.local/share/pnpm"
+    "$HOME/.local/share/mise/shims"
+  )
+  for entry in "${fallback[@]}"; do
+    if [[ -d "$entry" ]]; then
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    fi
+  done
   export PATH="$new_path"
+}
+
+resolve_bun_bin() {
+  local candidate resolved
+  candidate="$(command -v bun || true)"
+  [[ -n "$candidate" ]] || die "Required tool not found on PATH: bun"
+  resolved="$(realpath -e -- "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+  if [[ "$(basename -- "$resolved")" == "mise" ]] && command -v mise >/dev/null 2>&1; then
+    local mise_bun
+    mise_bun="$(mise which bun 2>/dev/null || true)"
+    if [[ -n "$mise_bun" && -x "$mise_bun" ]]; then
+      printf '%s' "$mise_bun"
+      return 0
+    fi
+  fi
+  printf '%s' "$candidate"
 }
 
 STRICT=0
@@ -111,6 +127,7 @@ cd -- "$REPO_DIR"
 for tool in bash bun git jq gitleaks; do
   command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
 done
+BUN_BIN="$(resolve_bun_bin)"
 
 # Disk-backed private CI_WORK inside canonical $HOME; NEVER delete caller's TMPDIR.
 [[ -n "${HOME:-}" && -d "$HOME" ]] || die "HOME must be an existing directory"
@@ -192,12 +209,12 @@ run_stage() {
 }
 
 printf '[ci-local] repo=%s bun=%s strict=%d tmpdir=%s\n' \
-  "$REPO_DIR" "$(bun --version)" "$STRICT" "$TMPDIR"
+  "$REPO_DIR" "$("$BUN_BIN" --version)" "$STRICT" "$TMPDIR"
 
 # Hydrate node_modules from local Bun cache only if absent (zero network).
 if [[ ! -d node_modules ]]; then
   run_stage "offline dependency hydrate (bun --frozen-lockfile --offline)" \
-    env BUN_DO_NOT_TRACK=1 bun --no-env-file install --frozen-lockfile --offline --ignore-scripts
+    env BUN_DO_NOT_TRACK=1 "$BUN_BIN" --no-env-file install --frozen-lockfile --offline --ignore-scripts
 fi
 
 # Stage 1: Shell syntax, JSON validation, TS parse & strict tsc --noEmit
@@ -214,13 +231,6 @@ check_syntax_and_types() {
   for jf in "${json_files[@]}"; do
     [[ -f "$jf" && ! -L "$jf" ]] || die "Missing or symlinked JSON file: $jf"
   done
-  BUN_DO_NOT_TRACK=1 bun --no-env-file --smol -e '
-    import { readFileSync } from "node:fs";
-    for (const file of process.argv.slice(1)) {
-      JSON.parse(readFileSync(file, "utf8"));
-      console.log("json-ok:", file);
-    }
-  ' -- "${json_files[@]}"
 
   local -a ts_files=(
     core.ts
@@ -234,15 +244,22 @@ check_syntax_and_types() {
   for f in "${ts_files[@]}"; do
     [[ -f "$f" && ! -L "$f" ]] || die "Missing or symlinked TypeScript file: $f"
   done
-  printf 'Bun.Transpiler TS parse check (%d files)\n' "${#ts_files[@]}"
-  BUN_DO_NOT_TRACK=1 bun --no-env-file --smol -e '
+  printf 'JSON + Bun.Transpiler TS parse check (%d JSON, %d TS files)\n' "${#json_files[@]}" "${#ts_files[@]}"
+  BUN_DO_NOT_TRACK=1 "$BUN_BIN" --no-env-file --smol -e '
     import { readFileSync } from "node:fs";
+    const sep = process.argv.indexOf("--ts");
+    const jsonFiles = process.argv.slice(1, sep);
+    const tsFiles = process.argv.slice(sep + 1);
+    for (const file of jsonFiles) {
+      JSON.parse(readFileSync(file, "utf8"));
+      console.log("json-ok:", file);
+    }
     const transpiler = new Bun.Transpiler({ loader: "ts" });
-    for (const file of process.argv.slice(1)) {
+    for (const file of tsFiles) {
       transpiler.transformSync(readFileSync(file, "utf8"));
       console.log("ts-ok:", file);
     }
-  ' -- "${ts_files[@]}"
+  ' -- "${json_files[@]}" --ts "${ts_files[@]}"
 
   [[ -x ./node_modules/.bin/tsc ]] || die "Missing executable ./node_modules/.bin/tsc (run bun install --frozen-lockfile)"
   printf 'Running ./node_modules/.bin/tsc --noEmit...\n'
@@ -266,7 +283,7 @@ run_tests() {
     XDG_DATA_HOME="$CI_WORK/test-home/.local/share" \
     XDG_STATE_HOME="$CI_WORK/test-home/.local/state" \
     BUN_DO_NOT_TRACK=1 \
-    bun --no-env-file --smol test --timeout=15000 --max-concurrency=4
+    "$BUN_BIN" --no-env-file --smol test --timeout=15000 --max-concurrency=4 < /dev/null
 }
 run_stage "offline bun test suite" run_tests
 
