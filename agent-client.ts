@@ -6,7 +6,7 @@
  */
 
 import { WebSocket } from 'ws';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -14,6 +14,80 @@ import { nanoid } from 'nanoid';
 
 const DEFAULT_ORCHESTRATOR_URL = 'ws://127.0.0.1:9999';
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const DEFAULT_MAX_RESULT_BYTES = 256 * 1024; // 256 KiB (safely below 1 MiB WS maxPayload)
+export const DEFAULT_MAX_OUTPUT_CHUNK_BYTES = 64 * 1024; // 64 KiB per WS task_output frame
+const INITIAL_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+
+/**
+ * Keep only the trailing `maxBytes` of streamed output so chatty tasks cannot
+ * grow heap memory unboundedly or exceed the orchestrator's WebSocket maxPayload.
+ */
+export class BoundedTailBuffer {
+  private readonly maxBytes: number;
+  private chunks: Buffer[] = [];
+  private currentBytes = 0;
+  private droppedBytes = 0;
+
+  constructor(maxBytes: number = DEFAULT_MAX_RESULT_BYTES) {
+    this.maxBytes = Math.max(1024, Math.floor(maxBytes));
+  }
+
+  append(text: string): void {
+    if (!text) return;
+    const buf = Buffer.from(text, 'utf8');
+    if (buf.length >= this.maxBytes) {
+      this.droppedBytes += this.currentBytes + (buf.length - this.maxBytes);
+      this.chunks = [buf.subarray(buf.length - this.maxBytes)];
+      this.currentBytes = this.maxBytes;
+      return;
+    }
+
+    this.chunks.push(buf);
+    this.currentBytes += buf.length;
+
+    while (this.currentBytes > this.maxBytes && this.chunks.length > 0) {
+      const overflow = this.currentBytes - this.maxBytes;
+      const head = this.chunks[0]!;
+      if (head.length <= overflow) {
+        this.chunks.shift();
+        this.currentBytes -= head.length;
+        this.droppedBytes += head.length;
+      } else {
+        this.chunks[0] = head.subarray(overflow);
+        this.currentBytes -= overflow;
+        this.droppedBytes += overflow;
+      }
+    }
+  }
+
+  get truncated(): boolean {
+    return this.droppedBytes > 0;
+  }
+
+  get byteLength(): number {
+    return this.currentBytes;
+  }
+
+  toString(): string {
+    const body = this.chunks.length === 0 ? '' : Buffer.concat(this.chunks).toString('utf8');
+    if (this.droppedBytes > 0) {
+      return `[... truncated ${this.droppedBytes} earlier bytes ...]\n${body}`;
+    }
+    return body;
+  }
+}
+
+export function getReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.min(10, Math.floor(attempt)));
+  return Math.min(MAX_RECONNECT_DELAY_MS, INITIAL_RECONNECT_DELAY_MS * 2 ** safeAttempt);
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : fallback;
+}
 
 export interface DispatchedTask {
   id: string;
@@ -125,12 +199,51 @@ function startAgentClient() {
   const sessionDir = getSessionDir();
   fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 
+  const maxResultBytes = parseNonNegativeInt(
+    process.env.AGENT_OS_MAX_RESULT_BYTES,
+    DEFAULT_MAX_RESULT_BYTES
+  );
+  const taskTimeoutMs = parseNonNegativeInt(process.env.AGENT_OS_TASK_TIMEOUT_MS, 0);
+  const writeLocalTranscript = process.env.AGENT_OS_CLIENT_TRANSCRIPT === '1';
+
   let ws: WebSocket;
   let busy = false;
+  let shuttingDown = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeShell: ChildProcess | undefined;
 
-  function sendMessage(type: string, payload: Record<string, unknown>) {
+  function killProcessTree(child: ChildProcess | undefined) {
+    if (!child || child.exitCode !== null || child.killed) return;
+    try {
+      if (typeof child.pid === 'number' && child.pid > 0) {
+        process.kill(-child.pid, 'SIGTERM');
+        return;
+      }
+    } catch {
+      // fall back to direct child kill
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore if already exited
+    }
+  }
+
+  function sendMessage(type: string, payload: Record<string, unknown>): boolean {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type, ...payload }));
+      return true;
+    }
+    return false;
+  }
+
+  function sendChunkedOutput(sessionId: string, text: string) {
+    for (let offset = 0; offset < text.length; offset += DEFAULT_MAX_OUTPUT_CHUNK_BYTES) {
+      sendMessage('task_output', {
+        output: text.slice(offset, offset + DEFAULT_MAX_OUTPUT_CHUNK_BYTES),
+        sessionId,
+      });
     }
   }
 
@@ -159,15 +272,33 @@ function startAgentClient() {
     console.log(`[${agentName}] Executing: ${task.title}`);
     sendMessage('task_start', { taskId, sessionId });
 
-    const transcript: string[] = [
-      `Task: ${task.title}`,
-      `Description: ${task.description}`,
-      `Started: ${new Date().toISOString()}`,
-      '',
-    ];
+    let transcriptFd: number | undefined;
+    const appendLocalTranscript = (line: string) => {
+      if (transcriptFd === undefined) return;
+      try {
+        fs.writeSync(transcriptFd, `${line}\n`);
+      } catch {
+        // ignore secondary local transcript write error
+      }
+    };
+
+    if (writeLocalTranscript) {
+      try {
+        fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+        const transcriptPath = resolveSafeTranscriptPath(sessionDir, sessionId);
+        transcriptFd = fs.openSync(transcriptPath, 'w', 0o600);
+        appendLocalTranscript(`Task: ${task.title}`);
+        appendLocalTranscript(`Description: ${task.description}`);
+        appendLocalTranscript(`Started: ${new Date().toISOString()}`);
+        appendLocalTranscript('');
+      } catch (err) {
+        console.error(`[${agentName}] Failed to open local transcript:`, err);
+      }
+    }
 
     const shell = spawn('zsh', getShellSpawnArgs(buildShellCommand(task.description)), {
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
       env: {
         ...process.env,
         AGENT_NAME: agentName,
@@ -175,41 +306,61 @@ function startAgentClient() {
         SESSION_ID: sessionId,
       },
     });
+    activeShell = shell;
 
-    let stdout = '';
-    let stderr = '';
+    const stdoutTail = new BoundedTailBuffer(maxResultBytes);
+    const stderrTail = new BoundedTailBuffer(maxResultBytes);
     let finished = false;
+    let timedOut = false;
+
+    const timeoutTimer =
+      taskTimeoutMs > 0
+        ? setTimeout(() => {
+            if (finished) return;
+            timedOut = true;
+            killProcessTree(shell);
+          }, taskTimeoutMs)
+        : undefined;
+    timeoutTimer?.unref?.();
 
     const finalize = (code: number | null, spawnError?: string) => {
       if (finished) return;
       finished = true;
       busy = false;
-
-      transcript.push(`Completed: ${new Date().toISOString()}`);
-      transcript.push(`Exit code: ${code ?? -1}`);
-      if (spawnError) {
-        transcript.push(`Spawn error: ${spawnError}`);
+      if (activeShell === shell) {
+        activeShell = undefined;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
       }
 
-      try {
-        fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-        const transcriptPath = resolveSafeTranscriptPath(sessionDir, sessionId);
-        fs.writeFileSync(transcriptPath, transcript.join('\n'), { mode: 0o600 });
-      } catch (err) {
-        console.error(`[${agentName}] Failed to write transcript:`, err);
+      if (transcriptFd !== undefined) {
+        appendLocalTranscript(`Completed: ${new Date().toISOString()}`);
+        appendLocalTranscript(`Exit code: ${code ?? -1}`);
+        if (spawnError) {
+          appendLocalTranscript(`Spawn error: ${spawnError}`);
+        }
+        try {
+          fs.closeSync(transcriptFd);
+        } catch {
+          // ignore close errors
+        }
+        transcriptFd = undefined;
       }
 
-      if (code === 0 && !spawnError) {
+      if (code === 0 && !spawnError && !timedOut) {
         sendMessage('task_complete', {
           taskId,
           sessionId,
-          result: stdout,
+          result: stdoutTail.toString(),
         });
         console.log(`[${agentName}] Task completed successfully`);
       } else {
-        const reason = spawnError
-          ? `Failed to spawn zsh: ${spawnError}`
-          : `Exited with code ${code}: ${stderr || stdout}`;
+        const reason = timedOut
+          ? `Task timed out after ${taskTimeoutMs}ms`
+          : spawnError
+            ? `Failed to spawn zsh: ${spawnError}`
+            : `Exited with code ${code}: ${stderrTail.toString() || stdoutTail.toString()}`;
         sendMessage('task_failed', {
           taskId,
           sessionId,
@@ -225,22 +376,16 @@ function startAgentClient() {
 
     shell.stdout.on('data', (data) => {
       const text = data.toString();
-      stdout += text;
-      transcript.push(text.trim());
-      sendMessage('task_output', {
-        output: text,
-        sessionId,
-      });
+      stdoutTail.append(text);
+      appendLocalTranscript(text.trimEnd());
+      sendChunkedOutput(sessionId, text);
     });
 
     shell.stderr.on('data', (data) => {
       const text = data.toString();
-      stderr += text;
-      transcript.push(`ERROR: ${text.trim()}`);
-      sendMessage('task_output', {
-        output: `[ERROR] ${text}`,
-        sessionId,
-      });
+      stderrTail.append(text);
+      appendLocalTranscript(`ERROR: ${text.trimEnd()}`);
+      sendChunkedOutput(sessionId, `[ERROR] ${text}`);
     });
 
     shell.on('close', (code) => {
@@ -248,13 +393,28 @@ function startAgentClient() {
     });
   }
 
+  function scheduleReconnect() {
+    if (shuttingDown || reconnectTimer) return;
+    const delay = getReconnectDelayMs(reconnectAttempt);
+    reconnectAttempt += 1;
+    console.log(`[${agentName}] Disconnected. Reconnecting in ${(delay / 1000).toFixed(1)}s...`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (!shuttingDown) {
+        connect();
+      }
+    }, delay);
+  }
+
   function connect() {
+    if (shuttingDown) return;
     const wsOptions = authToken
       ? { headers: { Authorization: `Bearer ${authToken}` } }
       : undefined;
     ws = new WebSocket(orchestratorUrl, wsOptions);
 
     ws.on('open', () => {
+      reconnectAttempt = 0;
       console.log(`[${agentName}] Connected to orchestrator`);
     });
 
@@ -285,10 +445,27 @@ function startAgentClient() {
     });
 
     ws.on('close', () => {
-      console.log(`[${agentName}] Disconnected. Reconnecting in 5s...`);
-      setTimeout(connect, 5000);
+      scheduleReconnect();
     });
   }
+
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    killProcessTree(activeShell);
+    try {
+      ws?.close();
+    } catch {
+      // ignore close errors
+    }
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   connect();
 

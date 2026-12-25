@@ -8,8 +8,10 @@ import { WebSocket } from 'ws';
 import * as core from '../core.ts';
 import { defineMissionControlTasks } from '../mission-control-tasks.ts';
 import {
+  BoundedTailBuffer,
   buildShellCommand,
   buildWebSocketUrl,
+  getReconnectDelayMs,
   getShellSpawnArgs,
   isSafeSessionId as clientIsSafeSessionId,
   resolveSafeTranscriptPath,
@@ -199,9 +201,98 @@ describe('agent-client.ts safety helpers', () => {
       'echo ok',
     ]);
   });
+  test('BoundedTailBuffer caps memory and preserves trailing output; reconnect backoff caps at 30s', () => {
+    const buf = new BoundedTailBuffer(1024);
+    for (let i = 0; i < 20; i++) {
+      buf.append(`chunk-${i}-${'x'.repeat(200)}\n`);
+    }
+    expect(buf.truncated).toBe(true);
+    expect(buf.byteLength).toBeLessThanOrEqual(1024);
+    const out = buf.toString();
+    expect(out).toContain('truncated');
+    expect(out).toContain('chunk-19-');
+
+    expect(getReconnectDelayMs(0)).toBe(1000);
+    expect(getReconnectDelayMs(1)).toBe(2000);
+    expect(getReconnectDelayMs(4)).toBe(16000);
+    expect(getReconnectDelayMs(8)).toBe(30000);
+  });
 });
 
 describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
+  test('streams large transcripts to disk while keeping in-memory transcript and task detail bounded', async () => {
+    const handle = orchestrator.startWebSocketServer({ host: '127.0.0.1', port: 0 });
+    try {
+      const taskId = orchestrator.addTask({
+        type: 'code',
+        title: 'Chatty task',
+        description: 'echo big',
+        deadline: new Date().toISOString(),
+        priority: 'high',
+        assignee: 'auto',
+      });
+
+      const bigChunk = `${'a'.repeat(16 * 1024)}\n`;
+      let sid = '';
+      let inRamBytes = 0;
+
+      await new Promise<void>((resolveDone, rejectDone) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${handle.port}?agent=stream-worker`);
+        ws.on('error', rejectDone);
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'task_dispatch') {
+            sid = msg.sessionId;
+            for (let i = 0; i < 32; i++) {
+              ws.send(JSON.stringify({ type: 'task_output', sessionId: sid, output: bigChunk }));
+            }
+            ws.send(
+              JSON.stringify({
+                type: 'task_complete',
+                taskId,
+                sessionId: sid,
+                result: 'r'.repeat(400 * 1024),
+              })
+            );
+            const deadline = Date.now() + 2000;
+            const poll = () => {
+              const snap = orchestrator.getOrchestratorSnapshot();
+              const sess = snap.activeSessions.get(sid);
+              if (sess) {
+                inRamBytes = Math.max(inRamBytes, sess.transcriptBytes);
+              }
+              const done = snap.tasks.find((t) => t.id === taskId);
+              if (done?.status === 'completed' && snap.activeSessions.size === 0) {
+                ws.close();
+                resolveDone();
+                return;
+              }
+              if (Date.now() >= deadline) {
+                ws.close();
+                rejectDone(new Error('Timed out waiting for chatty task'));
+                return;
+              }
+              setTimeout(poll, 10);
+            };
+            poll();
+          }
+        });
+      });
+
+      expect(inRamBytes).toBeLessThanOrEqual(orchestrator.MAX_IN_MEMORY_TRANSCRIPT_BYTES);
+      const sessFile = join(tempDir, 'sessions', `${sid}.log`);
+      expect(existsSync(sessFile)).toBe(true);
+      expect(readFileSync(sessFile, 'utf8').length).toBeGreaterThan(500 * 1024);
+
+      const completedTask = orchestrator.getOrchestratorSnapshot().tasks.find((t) => t.id === taskId);
+      expect(completedTask?.result).toContain('truncated');
+      expect(Buffer.byteLength(completedTask?.result ?? '', 'utf8')).toBeLessThan(
+        orchestrator.MAX_TASK_DETAIL_BYTES + 128
+      );
+    } finally {
+      await handle.close();
+    }
+  });
   test('refuses non-loopback bind without AGENT_OS_TOKEN and parses port 0 cleanly', () => {
     expect(() => orchestrator.startWebSocketServer({ host: '0.0.0.0', port: 0, token: '' })).toThrow(
       'Refusing to bind non-loopback'

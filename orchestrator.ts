@@ -50,6 +50,8 @@ export interface AgentSession {
   startedAt: Date;
   endedAt?: Date;
   transcript: string[];
+  transcriptBytes: number;
+  transcriptFd?: number;
   status: 'running' | 'completed' | 'failed';
 }
 
@@ -70,6 +72,9 @@ export interface OrchestratorServerHandle {
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 9999;
 const DEFAULT_MAX_PAYLOAD = 1024 * 1024; // 1 MiB
+export const MAX_IN_MEMORY_TRANSCRIPT_LINES = 200;
+export const MAX_IN_MEMORY_TRANSCRIPT_BYTES = 64 * 1024; // 64 KiB in-RAM tail per active session
+export const MAX_TASK_DETAIL_BYTES = 256 * 1024; // 256 KiB cap for persisted task result/error
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const AGENT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -143,7 +148,31 @@ export function tokensMatch(expected: string, actual: string): boolean {
   return crypto.timingSafeEqual(expectedDigest, actualDigest);
 }
 
+function closeSessionFd(session: AgentSession): void {
+  if (session.transcriptFd === undefined) {
+    return;
+  }
+  try {
+    fs.closeSync(session.transcriptFd);
+  } catch {
+    // ignore close errors
+  }
+  session.transcriptFd = undefined;
+}
+
+export function truncateTaskDetail(detail: string, maxBytes: number = MAX_TASK_DETAIL_BYTES): string {
+  const buf = Buffer.from(detail, 'utf8');
+  if (buf.length <= maxBytes) {
+    return detail;
+  }
+  const dropped = buf.length - maxBytes;
+  return `[... truncated ${dropped} earlier bytes ...]\n${buf.subarray(buf.length - maxBytes).toString('utf8')}`;
+}
+
 export function resetOrchestratorState(): void {
+  for (const session of activeSessions.values()) {
+    closeSessionFd(session);
+  }
   taskQueue = [];
   agents = new Map();
   activeSessions = new Map();
@@ -205,11 +234,45 @@ export function addLog(message: string): void {
   console.error(entry);
 }
 
-// Session transcript
+// Session transcript (streamed directly to disk with bounded in-RAM tail)
+function appendTranscriptLine(session: AgentSession, line: string): void {
+  if (session.transcriptFd !== undefined) {
+    try {
+      fs.writeSync(session.transcriptFd, `${line}\n`);
+    } catch (err) {
+      addLog(
+        `Failed to append session transcript ${session.id}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      closeSessionFd(session);
+    }
+  }
+
+  const lineBytes = Buffer.byteLength(line, 'utf8');
+  if (lineBytes > MAX_IN_MEMORY_TRANSCRIPT_BYTES) {
+    const tail = Buffer.from(line, 'utf8')
+      .subarray(lineBytes - MAX_IN_MEMORY_TRANSCRIPT_BYTES)
+      .toString('utf8');
+    session.transcript = [tail];
+    session.transcriptBytes = Buffer.byteLength(tail, 'utf8');
+    return;
+  }
+
+  session.transcript.push(line);
+  session.transcriptBytes += lineBytes;
+  while (
+    session.transcript.length > MAX_IN_MEMORY_TRANSCRIPT_LINES ||
+    session.transcriptBytes > MAX_IN_MEMORY_TRANSCRIPT_BYTES
+  ) {
+    const removed = session.transcript.shift();
+    if (removed === undefined) break;
+    session.transcriptBytes -= Buffer.byteLength(removed, 'utf8');
+  }
+}
+
 function logToSession(sessionId: string, message: string): void {
   const session = activeSessions.get(sessionId);
   if (session) {
-    session.transcript.push(`[${new Date().toISOString()}] ${message}`);
+    appendTranscriptLine(session, `[${new Date().toISOString()}] ${message}`);
   }
 }
 
@@ -221,6 +284,11 @@ function flushAndCloseSession(sessionId: string, status: 'completed' | 'failed')
   session.status = status;
   session.endedAt = new Date();
   activeSessions.delete(sessionId);
+
+  if (session.transcriptFd !== undefined) {
+    closeSessionFd(session);
+    return;
+  }
 
   try {
     const { sessionsDir } = ensureStateDirs();
@@ -253,9 +321,9 @@ export function updateTaskStatus(taskId: string, status: Task['status'], detail?
   if (task) {
     task.status = status;
     if (status === 'failed' && detail !== undefined) {
-      task.error = detail;
+      task.error = truncateTaskDetail(detail);
     } else if (detail !== undefined) {
-      task.result = detail;
+      task.result = truncateTaskDetail(detail);
     }
     if (status === 'running') task.startedAt = new Date();
     if (status === 'completed' || status === 'failed') task.completedAt = new Date();
@@ -355,14 +423,30 @@ export function dispatchTask(agentId: string, task: Task): boolean {
   }
 
   const sessionId = nanoid();
+  let transcriptFd: number | undefined;
+  try {
+    const { sessionsDir } = ensureStateDirs();
+    const transcriptPath = resolveSafeSessionPath(sessionsDir, sessionId);
+    transcriptFd = fs.openSync(transcriptPath, 'w', 0o600);
+  } catch (err) {
+    addLog(
+      `Failed to open session transcript ${sessionId}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
   const session: AgentSession = {
     id: sessionId,
     agentName: agent.name,
     taskId: task.id,
     startedAt: new Date(),
-    transcript: [`Task: ${task.title}`, `Description: ${task.description}`, ''],
+    transcript: [],
+    transcriptBytes: 0,
+    transcriptFd,
     status: 'running',
   };
+  appendTranscriptLine(session, `Task: ${task.title}`);
+  appendTranscriptLine(session, `Description: ${task.description}`);
+  appendTranscriptLine(session, '');
 
   agent.busy = true;
   agent.currentTask = task.id;
@@ -385,6 +469,7 @@ export function dispatchTask(agentId: string, task: Task): boolean {
     agent.currentTask = undefined;
     agent.currentSessionId = undefined;
     activeSessions.delete(sessionId);
+    closeSessionFd(session);
     task.status = 'pending';
     task.startedAt = undefined;
     saveState();
@@ -542,6 +627,10 @@ export function startWebSocketServer(options: ServerStartOptions = {}): Orchestr
       }
     });
 
+    ws.on('error', (err) => {
+      addLog(`WebSocket error from ${agentName}: ${err.message}`);
+    });
+
     ws.on('close', () => {
       if (agent.currentTask) {
         updateTaskStatus(
@@ -569,6 +658,9 @@ export function startWebSocketServer(options: ServerStartOptions = {}): Orchestr
 
   const close = () =>
     new Promise<void>((resolve) => {
+      for (const session of activeSessions.values()) {
+        closeSessionFd(session);
+      }
       for (const agent of agents.values()) {
         try {
           agent.ws?.terminate();
