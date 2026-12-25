@@ -62,11 +62,78 @@ format_message() {
   fi
 }
 
+# Stream a potentially large file (capped to tail max_bytes) into a valid JSON message
+# via stdin instead of argv, avoiding ARG_MAX crashes and bash memory spikes.
+format_message_from_file() {
+  local type="$1"
+  local session_id="$2"
+  local task_id="$3"
+  local field_name="$4"
+  local file_path="$5"
+  local max_bytes="${6:-${AGENT_OS_MAX_RESULT_BYTES:-262144}}"
+
+  local file_size=0
+  if [[ -f "$file_path" ]]; then
+    file_size="$(wc -c < "$file_path" | tr -d '[:space:]')"
+  fi
+
+  if (( file_size > max_bytes )); then
+    local dropped=$(( file_size - max_bytes ))
+    {
+      printf '[... truncated %d earlier bytes ...]\n' "$dropped"
+      tail -c "$max_bytes" -- "$file_path"
+    } | jq -cRs \
+      --arg type "$type" \
+      --arg sessionId "$session_id" \
+      --arg taskId "$task_id" \
+      --arg key "$field_name" \
+      '{type: $type, sessionId: $sessionId, taskId: $taskId, ($key): .}'
+  else
+    jq -cn \
+      --arg type "$type" \
+      --arg sessionId "$session_id" \
+      --arg taskId "$task_id" \
+      --arg key "$field_name" \
+      --rawfile val "$file_path" \
+      '{type: $type, sessionId: $sessionId, taskId: $taskId} + {($key): $val}'
+  fi
+}
+
+# Parse all 4 inbox fields in a single jq invocation (NUL-delimited, newline-safe).
+parse_inbox() {
+  local inbox_file="$1"
+  jq -j '
+    (.sessionId // ""), "\u0000",
+    (.task.id // ""), "\u0000",
+    (.task.title // ""), "\u0000",
+    (.task.description // ""), "\u0000"
+  ' -- "$inbox_file"
+}
+
+wait_for_inbox() {
+  local dir="$1"
+  if [[ -f "${dir}/inbox.json" ]]; then
+    return 0
+  fi
+  if command -v inotifywait >/dev/null 2>&1; then
+    inotifywait -qq -e close_write,moved_to,create -t 30 -- "$dir" >/dev/null 2>&1 || true
+  else
+    read -r -t 1 <> <(:) 2>/dev/null || sleep 1
+  fi
+}
+
 send_message() {
   local type="$1"
   local field_name="${2:-}"
   local field_value="${3:-}"
   format_message "$type" "$SESSION_ID" "$TASK_ID" "$field_name" "$field_value" >> "${TEMP_DIR}/outbox.json"
+}
+
+send_file_message() {
+  local type="$1"
+  local field_name="$2"
+  local file_path="$3"
+  format_message_from_file "$type" "$SESSION_ID" "$TASK_ID" "$field_name" "$file_path" >> "${TEMP_DIR}/outbox.json"
 }
 
 execute_task() {
@@ -76,6 +143,11 @@ execute_task() {
   printf '%b📋 Task: %s%b\n' "$YELLOW" "$task_title" "$NC"
   printf '%bDescription: %s%b\n\n' "$YELLOW" "$task_description" "$NC"
 
+  local -a zsh_flags=(-c)
+  if [[ "${AGENT_OS_INTERACTIVE_SHELL:-0}" == "1" ]]; then
+    zsh_flags=(-i -c)
+  fi
+
   # Pass all untrusted metadata via env into a single-quoted zsh script
   set +e
   env \
@@ -84,8 +156,10 @@ execute_task() {
     SESSION_ID="$SESSION_ID" \
     TASK_TITLE="$task_title" \
     TASK_DESCRIPTION="$task_description" \
-    zsh -i -c '
-      [ -f ~/.zshrc ] && source ~/.zshrc
+    zsh "${zsh_flags[@]}" '
+      if [ "${AGENT_OS_SKIP_ZSHRC:-0}" != "1" ] && [[ ! -o interactive ]]; then
+        [ -f ~/.zshrc ] && source ~/.zshrc
+      fi
 
       printf "=== Agent Context ===\n"
       printf "AGENT_NAME: %s\nTASK_ID: %s\n\n" "$AGENT_NAME" "$TASK_ID"
@@ -175,18 +249,18 @@ main() {
 
   while true; do
     if [[ -f "${TEMP_DIR}/inbox.json" ]]; then
-      SESSION_ID="$(jq -r '.sessionId // ""' "${TEMP_DIR}/inbox.json")"
-      TASK_ID="$(jq -r '.task.id // ""' "${TEMP_DIR}/inbox.json")"
-      local title description
-      title="$(jq -r '.task.title // ""' "${TEMP_DIR}/inbox.json")"
-      description="$(jq -r '.task.description // ""' "${TEMP_DIR}/inbox.json")"
+      local title="" description=""
+      {
+        IFS= read -r -d '' SESSION_ID
+        IFS= read -r -d '' TASK_ID
+        IFS= read -r -d '' title
+        IFS= read -r -d '' description
+      } < <(parse_inbox "${TEMP_DIR}/inbox.json")
 
       send_message "task_start"
 
       if execute_task "$title" "$description"; then
-        local result
-        result="$(cat "${TEMP_DIR}/transcript.log")"
-        send_message "task_complete" "result" "$result"
+        send_file_message "task_complete" "result" "${TEMP_DIR}/transcript.log"
         printf '%b✅ Task completed%b\n' "$GREEN" "$NC"
       else
         local rc=$?
@@ -195,9 +269,9 @@ main() {
       fi
 
       rm -f -- "${TEMP_DIR}/inbox.json"
+    else
+      wait_for_inbox "$TEMP_DIR"
     fi
-
-    sleep 1
   done
 }
 

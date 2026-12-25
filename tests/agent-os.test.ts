@@ -512,4 +512,54 @@ describe('agent-runner.sh JSON helper', () => {
       result: 'line1 "quoted" \\ slash\nline2',
     });
   });
+
+  test('parse_inbox extracts multiline fields in 1 jq call and format_message_from_file caps large transcripts', () => {
+    const inboxPath = join(tempDir, 'inbox.json');
+    writeFileSync(
+      inboxPath,
+      JSON.stringify({
+        sessionId: 'sess-9',
+        task: { id: 'task-9', title: 'Multi\nline title', description: 'echo "hi"\necho "bye"' },
+      })
+    );
+    const parseRes = spawnSync(
+      'bash',
+      [
+        '-c',
+        `source "$1" && { IFS= read -r -d '' sid; IFS= read -r -d '' tid; IFS= read -r -d '' title; IFS= read -r -d '' desc; } < <(parse_inbox "$2") && jq -cn --arg sid "$sid" --arg tid "$tid" --arg title "$title" --arg desc "$desc" '{sid:$sid,tid:$tid,title:$title,desc:$desc}'`,
+        '--',
+        RUNNER_PATH,
+        inboxPath,
+      ],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    expect(parseRes.status).toBe(0);
+    expect(JSON.parse(parseRes.stdout)).toEqual({
+      sid: 'sess-9',
+      tid: 'task-9',
+      title: 'Multi\nline title',
+      desc: 'echo "hi"\necho "bye"',
+    });
+
+    // Write a 300 KiB transcript and cap at 4096 bytes without hitting ARG_MAX
+    const bigLog = join(tempDir, 'big-transcript.log');
+    writeFileSync(bigLog, `${'A'.repeat(300 * 1024)}\nTAIL_MARKER\n`);
+    const fmtRes = spawnSync(
+      'bash',
+      [
+        '-c',
+        `source "$1" && format_message_from_file "task_complete" "sess-9" "task-9" "result" "$2" 4096`,
+        '--',
+        RUNNER_PATH,
+        bigLog,
+      ],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    expect(fmtRes.status).toBe(0);
+    const msg = JSON.parse(fmtRes.stdout);
+    expect(msg.type).toBe('task_complete');
+    expect(msg.result).toContain('truncated');
+    expect(msg.result).toContain('TAIL_MARKER');
+    expect(msg.result.length).toBeLessThan(4300);
+  });
 });
