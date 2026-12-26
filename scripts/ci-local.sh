@@ -151,6 +151,7 @@ fi
 
 CI_WORK=""
 CLEANUP_DONE=0
+declare -a BG_PIDS=()
 cleanup() {
   local rc=$?
   if (( CLEANUP_DONE == 1 )); then
@@ -158,6 +159,13 @@ cleanup() {
   fi
   CLEANUP_DONE=1
   set +e
+  local pid
+  for pid in "${BG_PIDS[@]}"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+  wait 2>/dev/null || true
   if [[ -n "${CI_WORK:-}" && -d "$CI_WORK" ]]; then
     rm -rf -- "$CI_WORK"
   fi
@@ -208,13 +216,75 @@ run_stage() {
   printf -- '--- [ci-local] %s OK (%ds) ---\n' "$label" "$elapsed"
 }
 
+declare -a STAGE_LABELS=()
+declare -a STAGE_LOGS=()
+declare -a STAGE_ELAPSED_FILES=()
+declare -a STAGE_PIDS=()
+
+launch_stage() {
+  local label="$1"
+  shift
+  local idx="${#STAGE_LABELS[@]}"
+  local log_file="$CI_WORK/stage-${idx}.log"
+  local elapsed_file="$CI_WORK/stage-${idx}.elapsed"
+  STAGE_LABELS+=("$label")
+  STAGE_LOGS+=("$log_file")
+  STAGE_ELAPSED_FILES+=("$elapsed_file")
+  (
+    local start_s="$SECONDS"
+    set -euo pipefail
+    "$@"
+    printf '%d' "$((SECONDS - start_s))" > "$elapsed_file"
+  ) >"$log_file" 2>&1 &
+  local pid=$!
+  STAGE_PIDS+=("$pid")
+  BG_PIDS+=("$pid")
+}
+
+wait_all_stages() {
+  local failed=0 i rc elapsed
+  for (( i = 0; i < ${#STAGE_PIDS[@]}; i++ )); do
+    rc=0
+    wait "${STAGE_PIDS[$i]}" || rc=$?
+    elapsed=0
+    if [[ -f "${STAGE_ELAPSED_FILES[$i]}" ]]; then
+      elapsed="$(cat "${STAGE_ELAPSED_FILES[$i]}")"
+    fi
+    printf '\n=== [ci-local] %s ===\n' "${STAGE_LABELS[$i]}"
+    cat "${STAGE_LOGS[$i]}"
+    if (( rc == 0 )); then
+      stages_run=$((stages_run + 1))
+      printf -- '--- [ci-local] %s OK (%ds) ---\n' "${STAGE_LABELS[$i]}" "$elapsed"
+    else
+      printf -- '--- [ci-local] %s FAILED (rc=%d) ---\n' "${STAGE_LABELS[$i]}" "$rc" >&2
+      failed=1
+    fi
+  done
+  STAGE_LABELS=()
+  STAGE_LOGS=()
+  STAGE_ELAPSED_FILES=()
+  STAGE_PIDS=()
+  if (( failed != 0 )); then
+    return 1
+  fi
+}
+
 printf '[ci-local] repo=%s bun=%s strict=%d tmpdir=%s\n' \
   "$REPO_DIR" "$("$BUN_BIN" --version)" "$STRICT" "$TMPDIR"
 
-# Hydrate node_modules from local Bun cache only if absent (zero network).
-if [[ ! -d node_modules ]]; then
-  run_stage "offline dependency hydrate (bun --frozen-lockfile --offline)" \
-    env BUN_DO_NOT_TRACK=1 "$BUN_BIN" --no-env-file install --frozen-lockfile --offline --ignore-scripts
+# Hydrate node_modules from local Bun cache only if absent or incomplete (zero network).
+hydrate_node_modules() {
+  local had_nm=0
+  [[ -d node_modules ]] && had_nm=1
+  if ! env BUN_DO_NOT_TRACK=1 "$BUN_BIN" --no-env-file install --frozen-lockfile --offline --ignore-scripts; then
+    if (( had_nm == 0 )) && [[ -d node_modules && ! -L node_modules ]]; then
+      rm -rf -- node_modules
+    fi
+    return 1
+  fi
+}
+if [[ ! -d node_modules || ! -d node_modules/nanoid || ( ! -x ./node_modules/.bin/tsgo && ! -x ./node_modules/.bin/tsc ) ]]; then
+  run_stage "offline dependency hydrate (bun --frozen-lockfile --offline)" hydrate_node_modules
 fi
 
 resolve_typecheck_bin() {
@@ -298,7 +368,6 @@ check_syntax_and_types() {
   printf 'Running %s --noEmit...\n' "$tc_bin"
   "$tc_bin" --noEmit
 }
-run_stage "syntax, JSON & TypeScript checks" check_syntax_and_types
 
 # Stage 2: Offline Bun unit, CLI & loopback WebSocket test suite
 run_tests() {
@@ -318,7 +387,6 @@ run_tests() {
     BUN_DO_NOT_TRACK=1 \
     "$BUN_BIN" --no-env-file --smol test --timeout=15000 --max-concurrency=4 < /dev/null
 }
-run_stage "offline bun test suite" run_tests
 
 # Stage 3: Gitleaks override check + tracked .env / Anthropic token pattern guard
 check_secret_guards() {
@@ -337,7 +405,9 @@ check_secret_guards() {
   fi
 
   local file_list="$CI_WORK/checked-files.nul"
+  local grep_list="$CI_WORK/grep-files.nul"
   : > "$file_list"
+  : > "$grep_list"
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git ls-files -z >> "$file_list"
     git ls-files -z --others --exclude-standard >> "$file_list"
@@ -348,7 +418,7 @@ check_secret_guards() {
   local ant_re
   ant_re='sk-'"ant-"'(api|oat|admin)[0-9]{2}-[A-Za-z0-9_-]{10,}'
 
-  local rel base
+  local rel base grep_count=0
   while IFS= read -r -d '' rel; do
     rel="${rel#./}"
     [[ -n "$rel" && "$rel" != node_modules && "$rel" != node_modules/* ]] || continue
@@ -357,15 +427,21 @@ check_secret_guards() {
       die "Refusing tracked or non-ignored env file: $rel"
     fi
     if [[ -f "$rel" && ! -L "$rel" ]]; then
-      if grep -Eq -- "$ant_re" "$rel"; then
-        die "Potential Anthropic credential pattern detected in: $rel"
-      fi
+      printf '%s\0' "$rel" >> "$grep_list"
+      grep_count=$((grep_count + 1))
     fi
   done < "$file_list"
 
-  printf 'No gitleaks overrides, tracked .env files, or Anthropic token patterns found.\n'
+  if (( grep_count > 0 )); then
+    local matched
+    matched="$(xargs -0 grep -lE -- "$ant_re" < "$grep_list" || true)"
+    if [[ -n "$matched" ]]; then
+      die "Potential Anthropic credential pattern detected in: $matched"
+    fi
+  fi
+
+  printf 'No gitleaks overrides, tracked .env files, or Anthropic token patterns found (%d files checked).\n' "$grep_count"
 }
-run_stage "secret guard & override check" check_secret_guards
 
 copy_for_scan() {
   local rel="$1"
@@ -406,36 +482,54 @@ run_gitleaks_scan() {
   local wt_list="$CI_WORK/wt-files.nul"
   : > "$wt_list"
 
+  local -a gl_pids=()
+  local -a gl_logs=()
+
   if (( in_git == 1 )); then
     if git rev-parse --verify HEAD >/dev/null 2>&1; then
       if git cat-file -e "${HISTORICAL_ENV_REMOVAL_COMMIT}^{commit}" 2>/dev/null; then
         local post_count
         post_count="$(git rev-list --count --all "^${HISTORICAL_ENV_REMOVAL_COMMIT}" 2>/dev/null || echo 0)"
         if (( post_count > 0 )); then
-          printf 'Scanning %d post-%s commit(s) with gitleaks...\n' "$post_count" "${HISTORICAL_ENV_REMOVAL_COMMIT:0:7}"
-          env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-            gitleaks git --log-opts="--full-history -m --all ^${HISTORICAL_ENV_REMOVAL_COMMIT}" \
-            --no-banner --redact \
-            --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+          local gl_hist_log="$CI_WORK/gitleaks-hist.log"
+          gl_logs+=("$gl_hist_log")
+          (
+            printf 'Scanning %d post-%s commit(s) with gitleaks...\n' "$post_count" "${HISTORICAL_ENV_REMOVAL_COMMIT:0:7}"
+            env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
+              gitleaks git --log-opts="--full-history -m --all ^${HISTORICAL_ENV_REMOVAL_COMMIT}" \
+              --no-banner --redact \
+              --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+          ) >"$gl_hist_log" 2>&1 &
+          gl_pids+=("$!")
         else
           printf 'No commits after %s yet; scanning full working tree and staged changes.\n' "${HISTORICAL_ENV_REMOVAL_COMMIT:0:7}"
           git ls-files -z >> "$wt_list"
         fi
       else
-        printf 'Scanning git history (shallow clone) with gitleaks...\n'
-        env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-          gitleaks git --no-banner --redact \
-          --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+        local gl_shallow_log="$CI_WORK/gitleaks-shallow.log"
+        gl_logs+=("$gl_shallow_log")
+        (
+          printf 'Scanning git history (shallow clone) with gitleaks...\n'
+          env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
+            gitleaks git --no-banner --redact \
+            --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+        ) >"$gl_shallow_log" 2>&1 &
+        gl_pids+=("$!")
       fi
     fi
 
     local staged_rc=0
     git diff --cached --quiet -- || staged_rc=$?
     if (( staged_rc == 1 )); then
-      printf 'Scanning staged changes with gitleaks...\n'
-      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks git --staged --no-banner --redact \
-        --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+      local gl_staged_log="$CI_WORK/gitleaks-staged.log"
+      gl_logs+=("$gl_staged_log")
+      (
+        printf 'Scanning staged changes with gitleaks...\n'
+        env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
+          gitleaks git --staged --no-banner --redact \
+          --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+      ) >"$gl_staged_log" 2>&1 &
+      gl_pids+=("$!")
     elif (( staged_rc > 1 )); then
       die "git diff --cached --quiet failed with exit code $staged_rc"
     fi
@@ -461,13 +555,37 @@ run_gitleaks_scan() {
     die "No files found to scan in non-git directory $REPO_DIR"
   fi
   if (( copied > 0 )); then
-    printf 'Scanning %d working-tree file(s) with gitleaks dir...\n' "$copied"
-    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-      gitleaks dir --max-archive-depth 2 --no-banner --redact \
-      --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
-      -- "$CI_WORK/wt-scan"
+    local gl_dir_log="$CI_WORK/gitleaks-dir.log"
+    gl_logs+=("$gl_dir_log")
+    (
+      printf 'Scanning %d working-tree file(s) with gitleaks dir...\n' "$copied"
+      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
+        gitleaks dir --max-archive-depth 2 --no-banner --redact \
+        --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
+        -- "$CI_WORK/wt-scan"
+    ) >"$gl_dir_log" 2>&1 &
+    gl_pids+=("$!")
+  fi
+
+  local gl_failed=0 gi grc
+  for (( gi = 0; gi < ${#gl_pids[@]}; gi++ )); do
+    grc=0
+    wait "${gl_pids[$gi]}" || grc=$?
+    cat "${gl_logs[$gi]}"
+    if (( grc != 0 )); then
+      gl_failed=1
+    fi
+  done
+  if (( gl_failed != 0 )); then
+    return 1
   fi
 }
-run_stage "gitleaks secret scan" run_gitleaks_scan
+
+# Run all 4 independent read-only CI stages concurrently and report in deterministic order.
+launch_stage "syntax, JSON & TypeScript checks" check_syntax_and_types
+launch_stage "offline bun test suite" run_tests
+launch_stage "secret guard & override check" check_secret_guards
+launch_stage "gitleaks secret scan" run_gitleaks_scan
+wait_all_stages
 
 printf '\n[ci-local] ALL STAGES PASSED (%d stages)\n' "$stages_run"
