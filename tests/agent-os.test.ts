@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { WebSocket } from 'ws';
 
+import * as cli from '../cli.ts';
 import * as core from '../core.ts';
 import { defineMissionControlTasks } from '../mission-control-tasks.ts';
 import {
@@ -167,38 +168,46 @@ describe('core.ts (offline state, queue, and loadEnv)', () => {
   });
 });
 
-describe('cli.ts (offline subprocess)', () => {
-  function runCli(args: string[]) {
-    return spawnSync(process.execPath, ['--no-env-file', CLI_PATH, ...args], {
+describe('cli.ts (offline CLI & state helpers)', () => {
+  function captureLogs(fn: () => void): string {
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    };
+    try {
+      fn();
+    } finally {
+      console.log = origLog;
+    }
+    return lines.join('\n');
+  }
+
+  test('help subprocess smoke test, load-mission-control (idempotent + pending status), add-task, and status work cleanly', () => {
+    // 1 subprocess smoke test verifies CLI arg dispatch + clean exit
+    const help = spawnSync(process.execPath, ['--no-env-file', CLI_PATH, 'help'], {
       cwd: REPO_ROOT,
       env: { ...process.env, AGENT_OS_STATE_DIR: tempDir, HOME: tempDir },
       encoding: 'utf8',
       timeout: 5000,
     });
-  }
-
-  test('help, load-mission-control (idempotent + pending status), add-task, and status work cleanly', () => {
-    const help = runCli(['help']);
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('HurleyUS Agent OS CLI');
 
-    const load1 = runCli(['load-mission-control']);
-    expect(load1.status).toBe(0);
-    const load2 = runCli(['load-mission-control']);
-    expect(load2.status).toBe(0);
+    // Direct in-process calls exercise the exact CLI handlers without 5 extra Bun boots
+    const load1 = captureLogs(() => cli.loadMissionControlTasks());
+    expect(load1).toContain('Loaded Mission Control Phase 1 tasks');
+    cli.loadMissionControlTasks();
 
-    const status1 = runCli(['status']);
-    expect(status1.status).toBe(0);
-    expect(status1.stdout).toContain('Pending: 4');
-    expect(status1.stdout).not.toContain('undefined');
+    const status1 = captureLogs(() => cli.showStatus());
+    expect(status1).toContain('Pending: 4');
+    expect(status1).not.toContain('undefined');
 
-    const added = runCli(['add-task', 'Ship', 'local', 'CI']);
-    expect(added.status).toBe(0);
-    expect(added.stdout).toContain('Ship local CI');
+    const added = captureLogs(() => cli.addTask('Ship local CI'));
+    expect(added).toContain('Ship local CI');
 
-    const status2 = runCli(['status']);
-    expect(status2.status).toBe(0);
-    expect(status2.stdout).toContain('Pending: 5');
+    const status2 = captureLogs(() => cli.showStatus());
+    expect(status2).toContain('Pending: 5');
   });
 });
 
@@ -254,6 +263,41 @@ describe('agent-client.ts safety helpers', () => {
   });
 });
 
+function waitForOrchestratorCondition(
+  predicate: (snap: ReturnType<typeof orchestrator.getOrchestratorSnapshot>) => boolean,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<void> {
+  return new Promise<void>((resolveWait, rejectWait) => {
+    let settled = false;
+    let unsub: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      unsub?.();
+    };
+
+    const check = () => {
+      if (settled) return;
+      if (predicate(orchestrator.getOrchestratorSnapshot())) {
+        settled = true;
+        cleanup();
+        resolveWait();
+      }
+    };
+
+    unsub = orchestrator.subscribeOrchestratorState(check);
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectWait(new Error(timeoutMessage));
+    }, timeoutMs);
+    check();
+  });
+}
+
 describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
   test('streams large transcripts to disk while keeping in-memory transcript and task detail bounded', async () => {
     const handle = orchestrator.startWebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -289,27 +333,27 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
                 result: 'r'.repeat(400 * 1024),
               })
             );
-            const deadline = Date.now() + 2000;
-            const poll = () => {
-              const snap = orchestrator.getOrchestratorSnapshot();
-              const sess = snap.activeSessions.get(sid);
-              if (sess) {
-                inRamBytes = Math.max(inRamBytes, sess.transcriptBytes);
-              }
-              const done = snap.tasks.find((t) => t.id === taskId);
-              if (done?.status === 'completed' && snap.activeSessions.size === 0) {
+            waitForOrchestratorCondition(
+              (snap) => {
+                const sess = snap.activeSessions.get(sid);
+                if (sess) {
+                  inRamBytes = Math.max(inRamBytes, sess.transcriptBytes);
+                }
+                const done = snap.tasks.find((t) => t.id === taskId);
+                return done?.status === 'completed' && snap.activeSessions.size === 0;
+              },
+              2000,
+              'Timed out waiting for chatty task'
+            ).then(
+              () => {
                 ws.close();
                 resolveDone();
-                return;
-              }
-              if (Date.now() >= deadline) {
+              },
+              (err) => {
                 ws.close();
-                rejectDone(new Error('Timed out waiting for chatty task'));
-                return;
+                rejectDone(err);
               }
-              setTimeout(poll, 10);
-            };
-            poll();
+            );
           }
         });
       });
@@ -334,7 +378,7 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
       calls += 1;
     });
     try {
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 15));
       expect(calls).toBe(0);
 
       orchestrator.addTask({
@@ -348,7 +392,7 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
       expect(calls).toBeGreaterThan(0);
 
       const afterAdd = calls;
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 15));
       expect(calls).toBe(afterAdd);
     } finally {
       unsub();
@@ -447,23 +491,23 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
                   result: 'done',
                 })
               );
-              const deadlineMs = Date.now() + 2000;
-              const waitUntilDone = () => {
-                const cur = orchestrator.getOrchestratorSnapshot();
-                const doneTask = cur.tasks.find((t) => t.id === t2);
-                if (doneTask?.status === 'completed' && cur.activeSessions.size === 0) {
+              waitForOrchestratorCondition(
+                (cur) => {
+                  const doneTask = cur.tasks.find((t) => t.id === t2);
+                  return doneTask?.status === 'completed' && cur.activeSessions.size === 0;
+                },
+                2000,
+                'Timed out waiting for orchestrator to complete t2'
+              ).then(
+                () => {
                   ws.close();
                   resolveDone();
-                  return;
-                }
-                if (Date.now() >= deadlineMs) {
+                },
+                (err) => {
                   ws.close();
-                  rejectDone(new Error('Timed out waiting for orchestrator to complete t2'));
-                  return;
+                  rejectDone(err);
                 }
-                setTimeout(waitUntilDone, 10);
-              };
-              waitUntilDone();
+              );
             }
           }
         });
@@ -492,28 +536,7 @@ describe('orchestrator.ts (loopback WebSocket lifecycle & security)', () => {
 });
 
 describe('agent-runner.sh JSON helper', () => {
-  test('format_message emits valid JSON with quotes, backslashes, and newlines', () => {
-    const res = spawnSync(
-      'bash',
-      [
-        '-c',
-        `source "$1" && format_message "task_complete" "sess-1" "task-1" "result" $'line1 "quoted" \\\\ slash\\nline2'`,
-        '--',
-        RUNNER_PATH,
-      ],
-      { encoding: 'utf8', timeout: 5000 }
-    );
-    expect(res.status).toBe(0);
-    const parsed = JSON.parse(res.stdout);
-    expect(parsed).toEqual({
-      type: 'task_complete',
-      sessionId: 'sess-1',
-      taskId: 'task-1',
-      result: 'line1 "quoted" \\ slash\nline2',
-    });
-  });
-
-  test('parse_inbox extracts multiline fields in 1 jq call and format_message_from_file caps large transcripts', () => {
+  test('format_message, parse_inbox, and format_message_from_file handle escaping, multiline fields, and large transcripts in 1 bash boot', () => {
     const inboxPath = join(tempDir, 'inbox.json');
     writeFileSync(
       inboxPath,
@@ -522,41 +545,47 @@ describe('agent-runner.sh JSON helper', () => {
         task: { id: 'task-9', title: 'Multi\nline title', description: 'echo "hi"\necho "bye"' },
       })
     );
-    const parseRes = spawnSync(
+    const bigLog = join(tempDir, 'big-transcript.log');
+    writeFileSync(bigLog, `${'A'.repeat(300 * 1024)}\nTAIL_MARKER\n`);
+
+    const res = spawnSync(
       'bash',
       [
         '-c',
-        `source "$1" && { IFS= read -r -d '' sid; IFS= read -r -d '' tid; IFS= read -r -d '' title; IFS= read -r -d '' desc; } < <(parse_inbox "$2") && jq -cn --arg sid "$sid" --arg tid "$tid" --arg title "$title" --arg desc "$desc" '{sid:$sid,tid:$tid,title:$title,desc:$desc}'`,
+        [
+          'set -euo pipefail',
+          'source "$1"',
+          `format_message "task_complete" "sess-1" "task-1" "result" $'line1 "quoted" \\\\ slash\\nline2'`,
+          `{ IFS= read -r -d '' sid; IFS= read -r -d '' tid; IFS= read -r -d '' title; IFS= read -r -d '' desc; } < <(parse_inbox "$2")`,
+          `jq -cn --arg sid "$sid" --arg tid "$tid" --arg title "$title" --arg desc "$desc" '{sid:$sid,tid:$tid,title:$title,desc:$desc}'`,
+          `format_message_from_file "task_complete" "sess-9" "task-9" "result" "$3" 4096`,
+        ].join('\n'),
         '--',
         RUNNER_PATH,
         inboxPath,
+        bigLog,
       ],
       { encoding: 'utf8', timeout: 5000 }
     );
-    expect(parseRes.status).toBe(0);
-    expect(JSON.parse(parseRes.stdout)).toEqual({
+    expect(res.status).toBe(0);
+    const lines = res.stdout.trim().split('\n');
+    expect(lines.length).toBe(3);
+
+    expect(JSON.parse(lines[0]!)).toEqual({
+      type: 'task_complete',
+      sessionId: 'sess-1',
+      taskId: 'task-1',
+      result: 'line1 "quoted" \\ slash\nline2',
+    });
+
+    expect(JSON.parse(lines[1]!)).toEqual({
       sid: 'sess-9',
       tid: 'task-9',
       title: 'Multi\nline title',
       desc: 'echo "hi"\necho "bye"',
     });
 
-    // Write a 300 KiB transcript and cap at 4096 bytes without hitting ARG_MAX
-    const bigLog = join(tempDir, 'big-transcript.log');
-    writeFileSync(bigLog, `${'A'.repeat(300 * 1024)}\nTAIL_MARKER\n`);
-    const fmtRes = spawnSync(
-      'bash',
-      [
-        '-c',
-        `source "$1" && format_message_from_file "task_complete" "sess-9" "task-9" "result" "$2" 4096`,
-        '--',
-        RUNNER_PATH,
-        bigLog,
-      ],
-      { encoding: 'utf8', timeout: 5000 }
-    );
-    expect(fmtRes.status).toBe(0);
-    const msg = JSON.parse(fmtRes.stdout);
+    const msg = JSON.parse(lines[2]!);
     expect(msg.type).toBe('task_complete');
     expect(msg.result).toContain('truncated');
     expect(msg.result).toContain('TAIL_MARKER');

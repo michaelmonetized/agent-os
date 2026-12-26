@@ -355,6 +355,7 @@ function flushAndCloseSession(sessionId: string, status: 'completed' | 'failed')
 
   if (session.transcriptFd !== undefined) {
     closeSessionFd(session);
+    notifyStateChange();
     return;
   }
 
@@ -365,6 +366,7 @@ function flushAndCloseSession(sessionId: string, status: 'completed' | 'failed')
   } catch (err) {
     addLog(`Failed to save session transcript ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
   }
+  notifyStateChange();
 }
 
 // Task queue management
