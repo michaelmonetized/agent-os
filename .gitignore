@@ -1,8 +1,14 @@
 node_modules/
 *.log
+*.tsbuildinfo
+dist/
+coverage/
 .DS_Store
 
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+
 

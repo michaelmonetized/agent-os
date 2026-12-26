@@ -217,7 +217,37 @@ if [[ ! -d node_modules ]]; then
     env BUN_DO_NOT_TRACK=1 "$BUN_BIN" --no-env-file install --frozen-lockfile --offline --ignore-scripts
 fi
 
-# Stage 1: Shell syntax, JSON validation, TS parse & strict tsc --noEmit
+resolve_typecheck_bin() {
+  local os_part arch_part native_bin
+  case "$(uname -s)" in
+    Linux) os_part="linux" ;;
+    Darwin) os_part="darwin" ;;
+    *) os_part="" ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch_part="x64" ;;
+    aarch64|arm64) arch_part="arm64" ;;
+    *) arch_part="" ;;
+  esac
+  if [[ -n "$os_part" && -n "$arch_part" ]]; then
+    native_bin="./node_modules/@typescript/native-preview-${os_part}-${arch_part}/lib/tsgo"
+    if [[ -x "$native_bin" && ! -L "$native_bin" ]]; then
+      printf '%s' "$native_bin"
+      return 0
+    fi
+  fi
+  if [[ -x ./node_modules/.bin/tsgo ]]; then
+    printf '%s' "./node_modules/.bin/tsgo"
+    return 0
+  fi
+  if [[ -x ./node_modules/.bin/tsc ]]; then
+    printf '%s' "./node_modules/.bin/tsc"
+    return 0
+  fi
+  return 1
+}
+
+# Stage 1: Shell syntax, JSON validation, TS parse & strict typecheck (tsgo/tsc)
 check_syntax_and_types() {
   local s
   for s in scripts/ci-local.sh agent-runner.sh start.sh; do
@@ -262,9 +292,11 @@ check_syntax_and_types() {
     }
   ' -- "${json_files[@]}" --ts "${ts_files[@]}"
 
-  [[ -x ./node_modules/.bin/tsc ]] || die "Missing executable ./node_modules/.bin/tsc (run bun install --frozen-lockfile)"
-  printf 'Running ./node_modules/.bin/tsc --noEmit...\n'
-  ./node_modules/.bin/tsc --noEmit
+  local tc_bin
+  tc_bin="$(resolve_typecheck_bin)" \
+    || die "Missing executable tsgo/tsc in ./node_modules (run bun install --frozen-lockfile)"
+  printf 'Running %s --noEmit...\n' "$tc_bin"
+  "$tc_bin" --noEmit
 }
 run_stage "syntax, JSON & TypeScript checks" check_syntax_and_types
 
