@@ -128,6 +128,63 @@ describe('core.ts (offline state, queue, and loadEnv)', () => {
     expect(done?.result).toBe('recovered-ok');
   });
 
+  test('processQueue runs independent tasks concurrently across agents and wakes dependent tasks without 2s polling', async () => {
+    const deadline = new Date('2026-12-31T00:00:00Z');
+    const tCode = core.addTask(
+      { type: 'code', title: 'Code', description: 'c', deadline, priority: 'critical', assignee: 'codex-dev', dependencies: [] },
+      { persist: false }
+    );
+    const tDesign = core.addTask(
+      { type: 'design', title: 'Design', description: 'd', deadline, priority: 'critical', assignee: 'sr-designer', dependencies: [] },
+      { persist: false }
+    );
+    const tArch = core.addTask(
+      { type: 'architecture', title: 'Arch', description: 'a', deadline, priority: 'critical', assignee: 'sr-architect', dependencies: [] },
+      { persist: false }
+    );
+    const tDep = core.addTask(
+      {
+        type: 'test',
+        title: 'QA',
+        description: 'q',
+        deadline,
+        priority: 'high',
+        assignee: 'qa-auditor',
+        dependencies: [tCode.id, tDesign.id, tArch.id],
+      },
+      { persist: false }
+    );
+
+    let active = 0;
+    let maxConcurrent = 0;
+    const order: string[] = [];
+    const mockClient = {
+      messages: {
+        create: async (req: { messages: Array<{ content: string }> }) => {
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          const prompt = req.messages[0]?.content ?? '';
+          await new Promise((r) => setTimeout(r, 25));
+          active -= 1;
+          if (prompt.includes('Task: QA')) order.push('QA');
+          else order.push('stage1');
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+      },
+    } as any;
+
+    const t0 = performance.now();
+    await core.processQueue(mockClient);
+    const elapsedMs = performance.now() - t0;
+
+    expect(maxConcurrent).toBe(3);
+    expect(order.at(-1)).toBe('QA');
+    expect(core.getProjectState().tasks.every((t) => t.status === 'completed')).toBe(true);
+    expect(core.getProjectState().tasks.find((t) => t.id === tDep.id)?.status).toBe('completed');
+    // Must complete far faster than serial (4x) or 2000ms poll wait
+    expect(elapsedMs).toBeLessThan(1500);
+  });
+
   test('extractTextBlocks joins text blocks and ignores non-text blocks', () => {
     expect(core.extractTextBlocks([])).toBe('');
     expect(

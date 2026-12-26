@@ -244,7 +244,7 @@ Deliver concrete results. No fluff. Output must be actionable code, design, or a
   saveState();
 }
 
-export function getNextTask(): Task | undefined {
+export function getNextTask(predicate?: (task: Task) => boolean): Task | undefined {
   const completedIds = new Set<string>();
   for (const t of projectState.tasks) {
     if (t.status === "completed") {
@@ -258,6 +258,7 @@ export function getNextTask(): Task | undefined {
 
   for (const t of projectState.tasks) {
     if (t.status !== "pending") continue;
+    if (predicate && !predicate(t)) continue;
     if (t.dependencies.length > 0) {
       let depsReady = true;
       for (const dep of t.dependencies) {
@@ -295,41 +296,58 @@ function hasCapableAgent(taskType: Task["type"]): boolean {
 
 export async function processQueue(client?: Pick<Anthropic, "messages">): Promise<void> {
   console.log("\n📋 Processing task queue...");
+  const inFlight = new Set<Promise<void>>();
 
   while (true) {
-    const task = getNextTask();
-    if (!task) {
+    // 1. Mark any ready tasks without a capable configured agent as blocked
+    let blockedAny = false;
+    while (true) {
+      const unsupported = getNextTask((t) => !hasCapableAgent(t.type));
+      if (!unsupported) break;
+      unsupported.status = "blocked";
+      unsupported.error = `No configured agent supports task type: ${unsupported.type}`;
+      blockedAny = true;
+      console.error(`⚠️  Blocked task ${unsupported.id}: ${unsupported.error}`);
+    }
+    if (blockedAny) {
+      saveState();
+    }
+
+    // 2. Recover stale busy flags if nothing is actually running
+    if (inFlight.size === 0 && !projectState.tasks.some((t) => t.status === "running")) {
+      for (const a of projectState.agents) {
+        if (a.busy) {
+          a.busy = false;
+          a.currentTask = undefined;
+        }
+      }
+    }
+
+    // 3. Dispatch all ready tasks that currently have an available agent (parallel pool)
+    let launched = 0;
+    while (true) {
+      const task = getNextTask((t) => Boolean(getAvailableAgent(t.type)));
+      if (!task) break;
+      const agent = getAvailableAgent(task.type);
+      if (!agent) break;
+
+      const p = executeTask(task, agent, client).finally(() => {
+        inFlight.delete(p);
+      });
+      inFlight.add(p);
+      launched += 1;
+    }
+
+    // 4. Wait event-driven for the next in-flight task to finish (0ms handoff vs 2000ms poll)
+    if (inFlight.size > 0) {
+      await Promise.race(inFlight);
+      continue;
+    }
+
+    if (launched === 0) {
       console.log("✅ No more tasks in queue");
       break;
     }
-
-    if (!hasCapableAgent(task.type)) {
-      task.status = "blocked";
-      task.error = `No configured agent supports task type: ${task.type}`;
-      saveState();
-      console.error(`⚠️  Blocked task ${task.id}: ${task.error}`);
-      continue;
-    }
-
-    const agent = getAvailableAgent(task.type);
-    if (!agent) {
-      const hasRunningTask = projectState.tasks.some((t) => t.status === "running");
-      if (!hasRunningTask) {
-        // Recover from stale busy flags instead of spinning forever in a 2s polling loop
-        for (const a of projectState.agents) {
-          if (a.types.includes(task.type) && a.busy) {
-            a.busy = false;
-            a.currentTask = undefined;
-          }
-        }
-        continue;
-      }
-      console.log(`⏳ No available agent for ${task.type}. Waiting...`);
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      continue;
-    }
-
-    await executeTask(task, agent, client);
   }
 }
 
