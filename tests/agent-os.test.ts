@@ -10,6 +10,7 @@ import * as core from '../core.ts';
 import { defineMissionControlTasks } from '../mission-control-tasks.ts';
 import {
   BoundedTailBuffer,
+  OutputBatcher,
   buildShellCommand,
   buildWebSocketUrl,
   getReconnectDelayMs,
@@ -317,6 +318,26 @@ describe('agent-client.ts safety helpers', () => {
     expect(getReconnectDelayMs(1)).toBe(2000);
     expect(getReconnectDelayMs(4)).toBe(16000);
     expect(getReconnectDelayMs(8)).toBe(30000);
+  });
+
+  test('OutputBatcher coalesces bursty output into bounded frames and flushes synchronously', () => {
+    const frames: string[] = [];
+    const batcher = new OutputBatcher((chunk) => frames.push(chunk), 4096, 50);
+    for (let i = 0; i < 200; i++) {
+      batcher.push(`line-${i}\n`);
+    }
+    // 200 small lines (<4 KiB total) stay coalesced until flush()
+    expect(frames.length).toBe(0);
+    batcher.flush();
+    expect(frames.length).toBe(1);
+    expect(frames[0]).toContain('line-0\n');
+    expect(frames[0]).toContain('line-199\n');
+
+    // Burst exceeding maxChunkBytes flushes immediately in <= maxChunkBytes slices
+    batcher.push('x'.repeat(10_000));
+    expect(frames.length).toBe(4);
+    expect(frames.slice(1).every((f) => f.length <= 4096)).toBe(true);
+    expect(frames.slice(1).join('').length).toBe(10_000);
   });
 });
 

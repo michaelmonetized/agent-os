@@ -163,7 +163,7 @@ function runOrchestrator(): void {
   console.log('🚀 Starting Agent OS Orchestrator...');
   console.log(`Listening on ${url}\n`);
 
-  const result = spawnSync('bun', ['run', 'orchestrator.ts'], {
+  const result = spawnSync(process.execPath, [path.join(import.meta.dir, 'orchestrator.ts')], {
     cwd: import.meta.dir,
     stdio: 'inherit',
   });
@@ -180,7 +180,7 @@ function spawnAgent(name: string): void {
   const url = getOrchestratorUrl();
   console.log(`🤖 Spawning agent: ${name}`);
 
-  const agent = spawn('bun', ['run', 'agent-client.ts', name, url], {
+  const agent = spawn(process.execPath, [path.join(import.meta.dir, 'agent-client.ts'), name, url], {
     cwd: import.meta.dir,
     stdio: 'inherit',
   });
@@ -298,6 +298,9 @@ if (import.meta.main) {
       break;
     case 'load-mission-control':
       loadMissionControlTasks();
+      if (process.argv.includes('--status')) {
+        showStatus();
+      }
       break;
     case 'help':
     case '--help':

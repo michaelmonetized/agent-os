@@ -16,8 +16,61 @@ const DEFAULT_ORCHESTRATOR_URL = 'ws://127.0.0.1:9999';
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const DEFAULT_MAX_RESULT_BYTES = 256 * 1024; // 256 KiB (safely below 1 MiB WS maxPayload)
 export const DEFAULT_MAX_OUTPUT_CHUNK_BYTES = 64 * 1024; // 64 KiB per WS task_output frame
+export const DEFAULT_OUTPUT_FLUSH_MS = 16; // coalesce bursty stdout/stderr into ~60fps WS frames
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
+
+/**
+ * Coalesces rapid stdout/stderr chunks into bounded WebSocket frames so chatty
+ * tool calls do not flood the orchestrator with per-line WS frames and
+ * synchronous transcript writes.
+ */
+export class OutputBatcher {
+  private readonly maxChunkBytes: number;
+  private readonly flushMs: number;
+  private readonly onFlush: (chunk: string) => void;
+  private buffer = '';
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(
+    onFlush: (chunk: string) => void,
+    maxChunkBytes: number = DEFAULT_MAX_OUTPUT_CHUNK_BYTES,
+    flushMs: number = DEFAULT_OUTPUT_FLUSH_MS
+  ) {
+    this.onFlush = onFlush;
+    this.maxChunkBytes = Math.max(1024, Math.floor(maxChunkBytes));
+    this.flushMs = Math.max(0, Math.floor(flushMs));
+  }
+
+  push(text: string): void {
+    if (!text) return;
+    this.buffer += text;
+    if (this.buffer.length >= this.maxChunkBytes) {
+      this.flush();
+      return;
+    }
+    if (this.timer === undefined) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.flush();
+      }, this.flushMs);
+      this.timer.unref?.();
+    }
+  }
+
+  flush(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (!this.buffer) return;
+    const payload = this.buffer;
+    this.buffer = '';
+    for (let offset = 0; offset < payload.length; offset += this.maxChunkBytes) {
+      this.onFlush(payload.slice(offset, offset + this.maxChunkBytes));
+    }
+  }
+}
 
 /**
  * Keep only the trailing `maxBytes` of streamed output so chatty tasks cannot
@@ -238,15 +291,6 @@ function startAgentClient() {
     return false;
   }
 
-  function sendChunkedOutput(sessionId: string, text: string) {
-    for (let offset = 0; offset < text.length; offset += DEFAULT_MAX_OUTPUT_CHUNK_BYTES) {
-      sendMessage('task_output', {
-        output: text.slice(offset, offset + DEFAULT_MAX_OUTPUT_CHUNK_BYTES),
-        sessionId,
-      });
-    }
-  }
-
   function executeTask(task: DispatchedTask, sessionId: string) {
     if (busy) {
       sendMessage('task_failed', {
@@ -310,6 +354,9 @@ function startAgentClient() {
 
     const stdoutTail = new BoundedTailBuffer(maxResultBytes);
     const stderrTail = new BoundedTailBuffer(maxResultBytes);
+    const outputBatcher = new OutputBatcher((chunk) => {
+      sendMessage('task_output', { output: chunk, sessionId });
+    });
     let finished = false;
     let timedOut = false;
 
@@ -327,6 +374,7 @@ function startAgentClient() {
       if (finished) return;
       finished = true;
       busy = false;
+      outputBatcher.flush();
       if (activeShell === shell) {
         activeShell = undefined;
       }
@@ -378,14 +426,14 @@ function startAgentClient() {
       const text = data.toString();
       stdoutTail.append(text);
       appendLocalTranscript(text.trimEnd());
-      sendChunkedOutput(sessionId, text);
+      outputBatcher.push(text);
     });
 
     shell.stderr.on('data', (data) => {
       const text = data.toString();
       stderrTail.append(text);
       appendLocalTranscript(`ERROR: ${text.trimEnd()}`);
-      sendChunkedOutput(sessionId, `[ERROR] ${text}`);
+      outputBatcher.push(`[ERROR] ${text}`);
     });
 
     shell.on('close', (code) => {
